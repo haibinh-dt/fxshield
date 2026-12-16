@@ -24,7 +24,8 @@
   var ROLE_LABEL = { ACCOUNTANT: 'Treasury accountant', CFO: 'CFO' };
   var ACTOR = { ACCOUNTANT: 'acc-01', CFO: 'cfo-01' };
   var PATH_LABEL = { A: 'Path A – spot cover (no action)', B: 'Path B – term-change swap via bank', NONE: 'No mismatch – standard settlement' };
-  var DEFAULT_CALC = { horizon: '3m', level: 'bad', lossLimitM: '40', forwardRate: '', stressedOverride: '', deliverableOverride: '' };
+  var PD = E.policyDefaults(null); // shared with chat.js (FXEngine.POLICY_DEFAULTS)
+  var DEFAULT_CALC = { horizon: PD.horizon, level: PD.level, lossLimitM: PD.lossLimitM, forwardRate: '', stressedOverride: '', deliverableOverride: '' };
 
   // ---------------------------------------------------------------- state + storage
   var storageOk = true;
@@ -128,7 +129,6 @@
     if (!storageOk) html = '<div class="note">Browser storage is unavailable: changes will be lost when the page closes.</div>' + html;
     main.innerHTML = html;
     if (state.screen === 'exposure') renderCalcResult();
-    renderChat();
   }
   function renderNav() {
     var nav = document.getElementById('nav');
@@ -315,7 +315,8 @@
   }
   function calcCard() {
     var c = slice().calc, d = slice().data;
-    if (!c.forwardRate && d.forwards.length) c.forwardRate = String(d.forwards[0].rate);
+    var pdf = E.policyDefaults(d);
+    if (!c.forwardRate && pdf.forwardRate != null) c.forwardRate = String(pdf.forwardRate);
     function opt(v, label, cur) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + label + '</option>'; }
     var bandOpts = ['typical', 'bad', 'severe'].map(function (lv) {
       return opt(lv, lv.charAt(0).toUpperCase() + lv.slice(1) + ' (' + fmt.num(D.stressBands[c.horizon][lv], 1) + '%)', c.level);
@@ -941,33 +942,55 @@
   }
 
   // ---------------------------------------------------------------- chat drawer "Ask FXShield" (answers come from FXChat)
-  // History lives in memory only; it is cleared when the dataset changes and on Reset.
-  var chat = { open: false, debug: false, log: [] };
-  function chatAsk(q) {
+  // History lives in memory only; it is cleared when the dataset changes and on Reset. The drawer is rebuilt only when
+  // it opens, a message is added, or the dataset/role/Reset changes it; per-message toggles update that message only.
+  var chat = { open: false, log: [] };
+  function chatState() {
+    var s = slice();
+    return { data: s.data, choice: s.choice, bands: D.stressBands, audit: s.audit, calcOpts: calcOpts(s.calc),
+      savedMappings: Object.keys(state.mappings || {}).length };
+  }
+  function lastContext() {
+    var m = chat.log[chat.log.length - 1];
+    return m ? m.r.context : null;
+  }
+  // force: a "Did you mean" pick { intent, ctx } re-asks the same question with that intent.
+  function chatAsk(q, force) {
     q = String(q || '').trim();
     if (!q) return;
-    var s = slice();
-    var r = CH.answer(q, { data: s.data, choice: s.choice, bands: D.stressBands });
+    var ctx = force ? force.ctx : lastContext();
+    var r = CH.answer(q, chatState(), ctx, force ? { forceIntent: force.intent } : null);
     if (r.intent === 'guardrail') audit('CHAT_GUARDRAIL', { question: q, category: r.guardrail });
-    chat.log.push({ q: q, r: r });
+    chat.log.push({ q: q, r: r, ctx: ctx, how: false, more: false });
   }
   function screenOf(id) { return SCREENS.filter(function (x) { return x.id === id; })[0]; }
-  function chatMessage(m) {
-    var r = m.r, sc = r.linkScreen ? screenOf(r.linkScreen) : null;
-    var go = sc ? (canSee(sc.id)
-      ? '<button type="button" class="btn btn-ghost btn-sm" data-action="chat-go" data-screen="' + sc.id + '">Go to screen ' + sc.n + ' ' + esc(sc.label) + '</button>'
-      : '<span class="muted small">Details are on screen ' + sc.n + ' ' + esc(sc.label) + ' (Treasury accountant).</span>') : '';
-    var how = chat.debug ? '<div class="chat-how small">Intent: ' + esc(r.intent) + ' · score ' + esc(r.score) +
+  function chatMessageInner(m, i) {
+    var r = m.r, sc = r.linkScreen ? screenOf(r.linkScreen) : null, btns = [];
+    if (r.intent === 'clarify') {
+      btns = r.choices.map(function (c) {
+        return '<button type="button" class="chip" data-action="chat-pick" data-i="' + i + '" data-intent="' + esc(c.intent) + '">' + esc(c.label) + '</button>';
+      });
+    }
+    if (r.detail) btns.push('<button type="button" class="btn btn-ghost btn-sm" data-action="chat-more" data-i="' + i + '">' + (m.more ? 'Less detail' : 'More detail') + '</button>');
+    if (sc) {
+      btns.push(canSee(sc.id)
+        ? '<button type="button" class="btn btn-ghost btn-sm" data-action="chat-go" data-screen="' + sc.id + '">Go to screen ' + sc.n + ' ' + esc(sc.label) + '</button>'
+        : '<span class="muted small">Details are on screen ' + sc.n + ' ' + esc(sc.label) + ' (Treasury accountant).</span>');
+    }
+    btns.push('<button type="button" class="btn btn-ghost btn-sm" data-action="chat-how" data-i="' + i + '">' + (m.how ? 'Hide' : 'Show') + ' how I understood this</button>');
+    var how = m.how ? '<div class="chat-how small">Intent: ' + esc(r.intent) + ' · score ' + esc(r.score) + ' · question type: ' + esc(r.qtype) +
+      (r.followUp ? ' · follow-up of the previous question' : '') +
       (r.guardrail ? ' · guardrail: ' + esc(r.guardrail) : '') +
-      ' · entities: ' + esc(['days', 'codes', 'banks', 'refs', 'terms'].filter(function (k) { return r.entities[k].length; })
+      ' · entities: ' + esc(['days', 'codes', 'banks', 'refs', 'terms', 'concepts'].filter(function (k) { return r.entities[k] && r.entities[k].length; })
         .map(function (k) { return k + ' ' + r.entities[k].join(', '); }).join('; ') || 'none') +
-      (r.corrections.length ? ' · typo fixes: ' + esc(r.corrections.map(function (c) { return c.from + ' → ' + c.to; }).join(', ')) : '') + '</div>' : '';
+      (r.corrections.length ? ' · typo fixes: ' + esc(r.corrections.map(function (c) { return c.from + ' → ' + c.to; }).join(', ')) : '') +
+      ' · top intents: ' + esc(r.ranked.map(function (x) { return x.intent + ' ' + x.score; }).join(', ')) + '</div>' : '';
     return '<div class="chat-q">' + esc(m.q) + '</div>' +
-      '<div class="chat-a' + (r.intent === 'guardrail' ? ' guard' : '') + '">' + esc(r.text).replace(/\n/g, '<br>') +
-      (r.sources.length ? '<div class="small muted">Sources: ' + esc(r.sources.join(', ')) + '</div>' : '') +
-      (go ? '<div class="btn-row">' + go + '</div>' : '') + how + '</div>';
+      '<div class="chat-a' + (r.intent === 'guardrail' ? ' guard' : '') + '">' + esc(r.text) +
+      (m.more && r.detail ? '<div class="chat-detail small">' + esc(r.detail).replace(/\n/g, '<br>') + '</div>' : '') +
+      '<div class="btn-row">' + btns.join('') + '</div>' + how + '</div>';
   }
-  function renderChat() {
+  function renderChat(scrollToEnd) {
     var box = document.getElementById('chat');
     if (!box) return;
     if (!chat.open) {
@@ -975,24 +998,35 @@
       return;
     }
     var input = document.getElementById('chat-input'), typed = input ? input.value : '';
+    var log0 = document.getElementById('chat-log'), keep = log0 ? log0.scrollTop : 0;
     box.innerHTML = '<div class="chat-drawer" role="dialog" aria-label="Ask FXShield">' +
       '<div class="chat-head"><b>Ask FXShield</b><button type="button" class="btn btn-ghost btn-sm" data-action="chat-toggle">Close</button></div>' +
       '<div class="chat-note small">Offline assistant: explains this company\'s FXShield numbers. It gives no advice and makes no decisions.</div>' +
       '<div class="chat-chips">' + CH.CHIPS.map(function (q) {
         return '<button type="button" class="chip" data-action="chat-chip" data-q="' + esc(q) + '">' + esc(q) + '</button>'; }).join('') + '</div>' +
-      '<div class="chat-log">' + (chat.log.length ? chat.log.map(chatMessage).join('') : '<p class="muted small">Ask about exposure, the USD gap, the variance bridge, exception codes, payment-delay options, bank consent or terms.</p>') + '</div>' +
-      '<label class="chat-debug small"><button type="button" class="btn btn-ghost btn-sm" data-action="chat-debug">' +
-        (chat.debug ? 'Hide' : 'Show') + ' how I understood this</button></label>' +
+      '<div class="chat-log" id="chat-log">' + (chat.log.length ? chat.log.map(function (m, i) {
+        return '<div class="chat-msg" id="chat-msg-' + i + '">' + chatMessageInner(m, i) + '</div>'; }).join('')
+        : '<p class="muted small">Ask about exposure, the USD gap, the variance bridge, exception codes, payment-delay options, bank consent, terms or a screen.</p>') + '</div>' +
       '<div class="chat-input-row"><input type="text" id="chat-input" placeholder="Type a question (English or Vietnamese)" autocomplete="off">' +
       '<button type="button" class="btn btn-sm" data-action="chat-send">Send</button></div></div>';
     input = document.getElementById('chat-input');
     if (input) input.value = typed;
+    var log = document.getElementById('chat-log');
+    if (log) log.scrollTop = scrollToEnd ? log.scrollHeight : keep; // jump to the bottom only for a new message
+  }
+  // Update one message in place (toggles): the drawer is not rebuilt and the scroll position is kept.
+  function updateChatMessage(i) {
+    var m = chat.log[i], node = document.getElementById('chat-msg-' + i), log = document.getElementById('chat-log');
+    if (!m || !node) return;
+    var keep = log ? log.scrollTop : 0;
+    node.innerHTML = chatMessageInner(m, i);
+    if (log) log.scrollTop = keep;
   }
   function chatClear() { chat.log = []; }
 
   // ---------------------------------------------------------------- events
   function act(action, el) {
-    var s = slice(), a;
+    var s = slice(), a, chatRedraw = 0; // 1 = rebuild the drawer, 2 = rebuild and scroll to the new message
     switch (action) {
       case 'nav':
         state.screen = el.getAttribute('data-screen'); verifyResult = null; break;
@@ -1000,7 +1034,7 @@
         if (!window.confirm('Reset the demo? All decisions, escalations and audit entries are cleared and the datasets are restored.')) return;
         state = freshState(state.datasetId, state.role, state.screen); // also clears saved mappings
         verifyResult = null; stage = null; importResult = null;
-        pendingConsent = null; bankResult = null; portalWin = null; portalNotice = null; confirmResult = null; chatClear(); break;
+        pendingConsent = null; bankResult = null; portalWin = null; portalNotice = null; confirmResult = null; chatClear(); chatRedraw = 1; break;
       case 'load-sample':
         var srcK = sourceOf(el.getAttribute('data-kind'));
         if (srcK.kind === 'camt') {
@@ -1077,14 +1111,22 @@
         portalNotice = null; break;
       case 'chat-toggle':
         chat.open = !chat.open; renderChat(); return;
-      case 'chat-debug':
-        chat.debug = !chat.debug; renderChat(); return;
+      case 'chat-how':
+      case 'chat-more':
+        var mi = Number(el.getAttribute('data-i')), msg = chat.log[mi];
+        if (!msg) return;
+        if (action === 'chat-how') msg.how = !msg.how; else msg.more = !msg.more;
+        updateChatMessage(mi); return; // no re-render: the scroll position stays where it is
       case 'chat-chip':
-        chatAsk(el.getAttribute('data-q')); break;
+        chatAsk(el.getAttribute('data-q')); chatRedraw = 2; break;
+      case 'chat-pick':
+        var pm = chat.log[Number(el.getAttribute('data-i'))];
+        if (!pm || pm.r.intent !== 'clarify') return;
+        chatAsk(pm.q, { intent: el.getAttribute('data-intent'), ctx: pm.ctx }); chatRedraw = 2; break;
       case 'chat-send':
         var ci = document.getElementById('chat-input');
         if (!ci || !String(ci.value).trim()) return;
-        chatAsk(ci.value); ci.value = ''; break;
+        chatAsk(ci.value); ci.value = ''; chatRedraw = 2; break;
       case 'chat-go':
         var gs = el.getAttribute('data-screen');
         if (!canSee(gs)) return;
@@ -1135,6 +1177,7 @@
     }
     save();
     render();
+    if (chatRedraw) renderChat(chatRedraw === 2);
   }
 
   document.addEventListener('click', function (ev) {
@@ -1145,7 +1188,7 @@
     var t = ev.target;
     if (t.id === 'sel-dataset') {
       state.datasetId = t.value; verifyResult = null; stage = null; importResult = null;
-      pendingConsent = null; bankResult = null; confirmResult = null; portalNotice = null; chatClear(); save(); render();
+      pendingConsent = null; bankResult = null; confirmResult = null; portalNotice = null; chatClear(); save(); render(); renderChat();
     }
     else if (t.getAttribute && t.getAttribute('data-file-kind')) {
       var file = t.files && t.files[0], kind = t.getAttribute('data-file-kind');
@@ -1160,7 +1203,7 @@
       stage.fields[col] = t.value || null; stage.manual[col] = true;
       stage.approved = false; stage.savedAt = null; stage.validation = null; render();
     }
-    else if (t.id === 'sel-role') { if (!ACCESS[t.value]) return; state.role = t.value; verifyResult = null; save(); render(); }
+    else if (t.id === 'sel-role') { if (!ACCESS[t.value]) return; state.role = t.value; verifyResult = null; save(); render(); renderChat(); } // Go links depend on the role
     else if (t.id === 'sel-feed-scenario') { feedState().feedScenario = t.value; save(); render(); }
     else if (t.getAttribute && t.getAttribute('data-calc')) {
       slice().calc[t.getAttribute('data-calc')] = t.value; save();
@@ -1186,4 +1229,5 @@
   });
 
   render();
+  renderChat();
 })();

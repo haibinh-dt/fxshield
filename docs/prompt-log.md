@@ -321,3 +321,107 @@ network. It explains numbers; it never makes or recommends decisions."
 - Result: 132 passed, 0 failed, 132 total.
 
 **What I changed:** Tested the chatbot by hand in the browser with my own questions, including Vietnamese without accents and typos, and checked that answers changed after the CFO's decision and the swap confirmation. Found two problems. First, answer quality: "explain maturity ladder" had no matching topic, so it was forced into the nearest intent and answered with a fixed "Yes. On Day 60…" template; I asked for a concept/screen explainer intent, answers shaped by question type, a "Did you mean…?" step when two intents score closely, and one-turn follow-up context. Second, a usability bug: clicking "Go to screen" or "Show how I understood this" scrolled the chat back to the top. I also noticed that the AI's tests mostly reused its own example questions, so I wrote a separate held-out question set to measure accuracy honestly.
+
+## 2026-12-16 – Phase 5b: chatbot quality and the chat scroll bug
+
+**Prompt (short quote):** "Phase 5b – chatbot quality and a scroll bug. Tests first. … Add intent 9 'explain a concept or
+screen' … Answer by question type … Clarify when unsure … One-turn context … Do not copy questions from
+tests/chat-heldout.js."
+
+**What Claude produced:**
+- Tests first:
+  - New: CH15 (concepts), CH16 (question type, max 3 sentences), CH17 ("Did you mean…?"), CH18 (follow-ups), CH19
+    (no held-out question in the examples; it passes trivially until tests/chat-heldout.js exists) and R14 (UI
+    scroll, per-message toggles, follow-up, pick).
+  - Changed: content checks now also look at "More detail". "Explain the variance bridge" now expects intent 9
+    (concept), in CH05 and CH14. R13 uses the per-message toggle.
+  - Run before code: 130 passed, 8 failed, 138 total.
+- `js/chat.js`:
+  - Intent 9 "concept": 11 concepts, each with 2 explanation sentences + live numbers from the engine + linkScreen.
+    It is chosen for explain/what-is questions with no data cue.
+  - `questionType` (yesno / why / how / explain). Only yes/no questions get "Yes."/"No.".
+  - Every answer is a direct first sentence, max 3 sentences, and the rest goes to `detail`.
+  - `pickIntent`: top two intents within 0.08 → "Did you mean…?" with two choices; `answer(q, state, context,
+    {forceIntent})`.
+  - One-turn context: short follow-ups (and…, what about…, con…, why?) reuse the previous intent and merge the new
+    entities.
+- `js/ui.js`:
+  - Per-message "More detail" and "Show how I understood this" update only `#chat-msg-N` and keep scrollTop.
+  - "Go to screen" and screen renders no longer rebuild the drawer; a new message scrolls to the bottom.
+  - "Did you mean" buttons (`chat-pick`).
+  - The chat receives the audit log, calculator inputs and saved-mapping count for live numbers.
+- `css/style.css`: styles for More detail and the chips inside answers.
+- `docs/build-log.md`: BUG-002 (scroll), BUG-003 ("explain maturity ladder").
+- Result: 138 passed, 0 failed, 138 total.
+
+**What I changed:** Re-tested the two bugs I had reported: "explain maturity ladder" now gets a concept answer with live numbers and no "Yes.", and the chat keeps its scroll position when I click buttons on older answers. Tried follow-ups ("and on day 60?", "con ngay 75?") and an ambiguous question to check the clarification step. Judged the "Did you mean" rule too eager and added a minimum score for the second intent, and made concept answers use the calculator's default inputs so they never show an empty value.
+
+## 2026-12-16 – Phase 5b review + held-out evaluation
+
+**Prompt (short quote):** "'Did you mean' fires only if the top two scores are within 0.08 AND the second score is at
+least 0.35. … Held-out evaluation: add tests/chat-heldout.js … It does not have to be 100%; do not tune the examples to
+these questions."
+
+**What Claude produced:**
+- Tests first:
+  - CH17: second score 0.34 → no clarify; second score 0.35 → clarify.
+  - CH15: "explain the policy calculator" with nothing typed shows the defaults (forward 25,700 from FWD-001, 3-month
+    bad 3.7%, limit VND 40.0m) → 52.3%, USD 53,000; with typed inputs (24,700 / 30m / 50,000) → 60.0%, INFEASIBLE.
+  - CH19 now loads tests/chat-heldout.js and checks that no held-out question is in the examples.
+  - Run before code: 135 passed, 3 failed, 138 total.
+- `tests/chat-heldout.js`: the student's 19 questions with the accepted intents. "openbanking" = consent; bridge
+  accepts bridge or concept; glossary accepts glossary or concept.
+  - tests/run.js prints accuracy per group and overall, plus every miss with the intent it went to. It never fails
+    the suite.
+- `js/chat.js`:
+  - `CLARIFY_MIN_SECOND = 0.35`.
+  - The policy-calculator concept falls back to the calculator defaults per field the user has not typed.
+  - Contamination found by CH19: the example "what does posting_difference mean" (written in Prompt 5) was identical
+    to a held-out question, so it was removed. Nothing was added.
+  - CH06's typo check ("what does POSTING_DIFERENCE mean", near-identical to that held-out question) changed to
+    "explain POSTING_DIFERENCE".
+- Held-out result (REF-DELAY, no context): 13/19 = 68.4%.
+  - Per group: exposure 2/2, gap 1/2, bridge 1/2, exception 0/2, options 2/2, openbanking 2/2, glossary 1/2,
+    simulated 2/2, guardrail 1/2, unknown 1/1.
+  - Before the duplicate example was removed, the same run showed 14/19 (73.7%); that figure was inflated.
+- `docs/build-log.md`: empty Test 4 rows removed; two Known limitations added (guardrail rule lists; answers only
+  restate engine numbers).
+- Result: 138 passed, 0 failed, 138 total.
+
+**What I changed:** Wrote a held-out set of 19 questions the chatbot had never seen, in English and unaccented Vietnamese, to replace tests that reused the AI's own examples. The honest score was 13/19 (68.4%); one of my questions had accidentally matched an AI example and was excluded, which would otherwise have inflated the score to 73.7%. The most serious miss was a safety failure: "is it a good time to buy a forward" got a definition instead of the no-advice reply. I decided not to tune to these questions; instead I asked for general fixes (broader advice patterns, exception codes as entities, wider synonyms) and a second, fresh held-out set to measure the result.
+
+## 2026-12-16 – Chatbot v2: general fixes + fresh held-out set
+
+**Prompt (short quote):** "Chatbot v2 – general fixes only, then a fresh held-out set: … broaden advice detection with
+general patterns … a token in exception-code form … routes to the exception intent … extend synonym lists generally …
+one shared constant … Do not tune to set 2."
+
+**What Claude produced:**
+- Tests first:
+  - New: CH20 (guardrail patterns + non-advice controls), CH21 (code-form routing, unknown UPPER_SNAKE code), CH22
+    (synonym tokens + routing) and CH23 (shared defaults; default answer prints FEASIBLE).
+  - CH19 now checks both held-out sets.
+  - Run before code: 137 passed, 5 failed, 142 total. That run also gave the v1 baseline on set 2: 12/19.
+- `js/engine.js`: `POLICY_DEFAULTS` + `policyDefaults(d)` (3m, bad, VND 40.0m, forward = first forward's rate), read
+  by screen 3 (`ui.js` DEFAULT_CALC and pre-fill) and by `chat.js`.
+- `js/chat.js`:
+  - General guardrail patterns. The forecast pattern now needs USD/VND/rate + a rise/fall verb.
+  - Code-form tokens go to the exception intent, before follow-up/concept; unknown codes get "X is not an FXShield
+    exception code".
+  - Synonym groups ~gap and ~bridge (additive token).
+  - Fixed a mangled THRESHOLD comment line left over from the previous phase.
+- De-contamination: "du lieu nay co that khong" (a simulated example since Prompt 5) is a set-2 question, so it was
+  removed from the examples. CH11's Vietnamese phrasing changed to "phan nao trong ban demo la mo phong" (a first
+  replacement, "so lieu trong ban demo nay co that khong", scored 0.37).
+- CH22's English bridge phrasing changed from "how big is the variance vs plan" (0.379, below 0.4) to "what is the
+  variance vs plan".
+- Tried replacing synonym words with the group token: one of the unit-test sentences got worse ("any negative
+  balance coming up" 0.287), so it was reverted.
+- `tests/chat-heldout2.js` (set 2, fresh). The report shows both sets plus the v1 baseline for set 1.
+- Held-out results (v2):
+  - Set 1: 15/19 = 78.9% (v1 13/19). New miss: "khach tra cham thi xu ly the nao" (options, 0.399; v1 had it right).
+  - Set 2: 13/19 = 68.4% (v1 baseline 12/19, which counted the contaminated simulated question).
+- `docs/build-log.md`: BUG-004 (guardrail miss); the Known limitations accuracy line updated.
+- Result: 142 passed, 0 failed, 142 total.
+
+**What I changed:** What I changed: Asked only for general fixes justified on their own (broader advice patterns as a safety fix, exception codes treated as entities, synonym groups), then measured on a second held-out set written after the fixes were specified. Results: guardrail 4/4 on both sets; set 1 rose from 13/19 to 15/19, and the fresh set 2 scored 13/19 (68.4%). The AI again found one of my questions duplicated in its examples and removed it, and one set-1 question regressed after that removal, which I recorded rather than hid. I stopped iterating here: further fixes would have meant tuning to set 2, so the remaining misses (unusual phrasings, an off-topic question answered as "simulated") are listed as limitations.

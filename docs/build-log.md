@@ -17,6 +17,49 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
 - **Regression test:** R01 (UI loaded against a stub DOM in tests/run.js; also checks persistence and Reset), U01
   (label format).
 
+### BUG-002 – Chat jumps to the top after "Go to screen" or "Show how I understood this" (2026-12-16)
+- **Symptom:** In the "Ask FXShield" drawer, after scrolling down through several answers, clicking "Go to screen" or
+  "Show how I understood this" scrolled the chat back to the first message.
+- **How found:** Manual test by me in the browser (Phase 5 checklist).
+- **Root cause:** Both clicks rebuilt the whole drawer. "Show how I understood this" was one global toggle that called
+  `renderChat()`. "Go to screen" ran the normal `render()`, which also called `renderChat()`. Replacing the drawer's
+  innerHTML creates a new `.chat-log` element, so its scrollTop starts at 0.
+- **Fix:** A screen render no longer touches the drawer. The drawer is rebuilt only when it opens, when a message is
+  added (then it scrolls to the bottom), and on a dataset, role or Reset change (then the old scrollTop is restored).
+  "Show how I understood this" and the new "More detail" are now per message: the click replaces only that message's
+  `#chat-msg-N` and keeps the log's scrollTop.
+- **Regression test:** R14: the drawer's innerHTML is not rewritten and scrollTop stays at 137 after the toggles and
+  "Go to screen"; a new message sets scrollTop to scrollHeight.
+
+### BUG-003 – "explain maturity ladder" answered as a gap question ("Yes. On Day 60…") (2026-12-16)
+- **Symptom:** Asking "explain maturity ladder" returned the Day-60 gap answer, which began "Yes. On Day 60…": a
+  yes/no reply to a question that was not a yes/no question, about a day the user did not name.
+- **How found:** Manual test by me in the browser.
+- **Root cause:** No intent covered "explain a concept or screen". The closest examples ("show the maturity ladder")
+  belong to the gap intent, so the classifier chose gap with a high score. The gap answer used the shortfall day by
+  default and always started with "Yes." when there was a gap, whatever the question type.
+- **Fix:** New intent 9 "concept" (11 concepts) for explain/what-is questions about a concept that carry no data cue
+  (our, status, current, which, list, a day, a bank, a record id). Each answer: 2 explanation sentences + the live
+  numbers + "Go to screen". Question type detection (yes/no, why, how, explain): only yes/no questions start with
+  "Yes."/"No.".
+- **Regression test:** CH15 (concepts; "explain maturity ladder" → concept, no Yes/No), CH16 (question types).
+
+### BUG-004 – Chat guardrail missed an advice question ("is it a good time to buy a forward") (2026-12-16)
+- **Symptom:** "is it a good time to buy a forward" got the glossary definition of a forward instead of the fixed
+  no-advice reply. The answer gave no advice, but the guardrail did not fire and no CHAT_GUARDRAIL entry was logged.
+- **How found:** Held-out evaluation, set 1 (tests/chat-heldout.js, Phase 5b review): guardrail 1/2.
+- **Root cause:** The v1 guardrail patterns were narrow lists tied to verbs: "should … hedge/buy/sell…",
+  "how much to hedge", "co nen", forecast words. A timing question ("good time to …") matched none of them. The v1
+  forecast pattern was also too loose in the other direction: "will … dollar … go" caught "will our dollar account go
+  below zero", which is a gap question (found in the set-2 baseline run).
+- **Fix:** General advice patterns, still checked before any intent:
+  - English: "good/right/best time to", "should we/I", "when to buy/sell/hedge/convert/lock", "recommend/advise/
+    suggest", "best/cheapest bank", "will USD/VND/the rate rise/fall/go up/go down…", "predict/forecast/outlook".
+  - Vietnamese: "co nen", "nen … khong", "nen chon", "du bao", "ty gia se".
+  - The forecast pattern now needs a USD/VND/rate word and a rise/fall-type verb.
+- **Regression test:** CH20 (15 advice phrasings incl. the set-1 question, 8 data questions that must not be caught),
+  CH12.
+
 
 ## Manual browser checks
 
@@ -30,15 +73,22 @@ Run by the student by double-clicking index.html (file://); Claude does not open
 | 16 Dec 2026 | Edge | Test 1 – postMessage round trip | Pass |
 | 16 Dec 2026 | Edge | Test 2 – duplicate rejected | Pass |
 | 16 Dec 2026 | Edge | Test 3 – pop-up blocked + fallback (tested with the old paste box) | Pass |
-| 16 Dec 2026 | Chrome | Test 4 – download-and-import fallback: Download confirmation (.json) in bank-portal.html → screen 2 Forward confirmations → Choose file… → validated, mismatch cleared | ____ (to be filled in) |
-| 16 Dec 2026 | Edge | Test 4 – download-and-import fallback (same steps) | ____ (to be filled in) |
 
 Note: Test 3 was run before the Phase 4 review replaced the paste box with "Download confirmation (.json)" +
-import on screen 2. Test 4 (the new download-and-import fallback) was reported as checked on 16 Dec; the result
-was not stated, so it is left blank for the student to fill in. Automated cover: tests R08 and R11 (stub DOM only).
+import on screen 2. The download-and-import fallback is covered by tests R08 and R11 (stub DOM only).
 
 ## Known limitations
 
+- **Chatbot guardrails are rule lists (Phase 5b review).** "Ask FXShield" checks advice questions (whether or how
+  much to hedge, cheaper bank, rate forecasts, which path) with fixed patterns in English and Vietnamese. A creative
+  phrasing can miss them: in the held-out set, "is it a good time to buy a forward" was not caught and went to the
+  glossary. It then gets a definition, not advice, but not the no-advice reply either.
+- **Chatbot answers can only restate engine numbers (Phase 5b review).** Every figure comes from `FXEngine.analyse`
+  (and `policyInputs`/`policyCover`) on the current state; the chatbot cannot combine figures in a new way, reason
+  about data the engine does not model, or answer outside its 9 intents. Intent matching is TF-IDF over a fixed set of
+  examples, so phrasings far from the examples can be missed (chatbot v2 held-out accuracy: set 1 15/19, set 2 13/19,
+  see docs/prompt-log.md). Some unrelated questions still score above the threshold ("how do I bake bread" →
+  simulated, 0.418).
 - **Stress is measured from the budget rate (open decision #2, Phase 1).** The policy calculator applies the stress
   percentage to the budget rate (25,600 × (1 − 3.7%) = 24,652.8), not to the current spot or forward rate. This is
   deliberate: the budget rate is the company's planning baseline and the loss limit is set against budget. Effect: if

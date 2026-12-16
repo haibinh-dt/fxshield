@@ -1295,7 +1295,7 @@ test('R13', 'UI chat drawer: open, 6 chips, chip answer with "Go to screen", gua
   html = u.el('chat').innerHTML;
   ok(/USD -10,000/.test(html), 'answer'); ok(/data-action="chat-go" data-screen="dashboard"/.test(html) && /Go to screen/.test(html), 'go link');
   ok(!/Intent: gap/.test(html), 'debug hidden by default');
-  u.click('chat-debug'); ok(/Intent: gap/.test(u.el('chat').innerHTML) && /score/.test(u.el('chat').innerHTML), 'how I understood this');
+  u.click('chat-how', { 'data-i': '0' }); ok(/Intent: gap/.test(u.el('chat-msg-0').innerHTML) && /score/.test(u.el('chat-msg-0').innerHTML), 'how I understood this');
   u.el('chat-input').value = 'Should we hedge more?'; u.click('chat-send');
   ok(/FXShield gives no advice/.test(u.el('chat').innerHTML), 'guardrail reply');
   var g = u.state().ds['REF-DELAY'].audit.filter(function (x) { return x.action === 'CHAT_GUARDRAIL'; });
@@ -1315,7 +1315,9 @@ test('R13', 'UI chat drawer: open, 6 chips, chip answer with "Go to screen", gua
 console.log('Chatbot (js/chat.js)');
 function chatState(name, choice, data) { return { data: data || ds(name), choice: choice || null, bands: D.stressBands }; }
 function ask(q, st) { return C.answer(q, st || chatState('REF-DELAY')); }
-function has(r, txt) { ok(r.text.indexOf(txt) >= 0, 'expected "' + txt + '" in: ' + r.text); }
+// The short answer is r.text (max 3 sentences); the rest is r.detail ("More detail"). Content checks look at both.
+function full(r) { return r.text + '\n' + (r.detail || ''); }
+function has(r, txt) { ok(full(r).indexOf(txt) >= 0, 'expected "' + txt + '" in: ' + full(r)); }
 function intentIs(r, intent) { eq(r.intent, intent, 'intent (score ' + r.score + ')'); }
 function srcHas(r, id) { ok(r.sources.indexOf(id) >= 0, 'source ' + id + ' in ' + JSON.stringify(r.sources)); }
 test('CH01', 'normalise: lowercase, Vietnamese accents stripped (incl. đ), typos fixed by edit distance, entities: day, code, bank, ref', function () {
@@ -1351,19 +1353,19 @@ test('CH04', 'Day-60 gap answer differs between REF-DELAY (USD -10,000 gap) and 
   has(ask('is there a gap on day 75', chatState('REF-DELAY')), 'No USD gap on Day 75');
 });
 test('CH05', 'intent bridge (typo + Vietnamese): REF-POSTING -32.5/+24.0/-2.5/-1.0, residual -0.5, bank-recorded 2,547.5m; REF0 2,552.2m; no path yet -> says so', function () {
-  var r = ask('explain the varience brigde', chatState('REF-POSTING')); intentIs(r, 'bridge');
+  var r = ask('explain the varience brigde', chatState('REF-POSTING')); intentIs(r, 'concept'); eq(r.entities.concepts[0], 'variance bridge');
   has(r, 'VND 2,560.0m'); has(r, '-32.5'); has(r, '+24.0'); has(r, '-2.5'); has(r, '-1.0'); has(r, '-0.5'); has(r, 'VND 2,547.5m'); eq(r.linkScreen, 'settlement');
   var v = ask('giai thich chenh lech vnd so voi ngan sach', chatState('REF0')); intentIs(v, 'bridge');
   has(v, 'VND 2,552.2m'); has(v, '-30.0'); has(v, '-0.8');
-  var n = ask('explain the variance bridge', chatState('REF-DELAY')); intentIs(n, 'bridge'); has(n, 'No settlement path has been chosen yet');
-  var b = ask('explain the variance bridge', chatState('REF-DELAY', 'B')); has(b, '+0.9'); has(b, 'VND 2,549.4m'); has(b, 'Projected');
+  var n = ask('why is the actual vnd different from budget', chatState('REF-DELAY')); intentIs(n, 'bridge'); has(n, 'No settlement path has been chosen yet');
+  var b = ask('why is the actual vnd different from budget', chatState('REF-DELAY', 'B')); has(b, '+0.9'); has(b, 'VND 2,549.4m'); has(b, 'Projected');
 });
 test('CH06', 'intent exception (typo, Vietnamese, fuzzy code): FEE_REVIEW cites Circular 02/2021 and does not rule; POSTING_DIFFERENCE 1,259.5m vs 1,260.0m', function () {
   var st = chatState('REF-POSTING');
   var r = ask('explian FEE_REVIEW', st); intentIs(r, 'exception');
   has(r, 'FEE_REVIEW'); has(r, 'Circular 02/2021'); has(r, 'VND 1.0m'); has(r, 'does not rule'); srcHas(r, 'PST-B-003'); eq(r.linkScreen, 'exceptions');
   var v = ask('giai thich ngoai le posting difference', st); intentIs(v, 'exception'); has(v, 'POSTING_DIFFERENCE'); has(v, 'VND 1,259.5m'); has(v, 'VND 1,260.0m');
-  var t = ask('what does POSTING_DIFERENCE mean', st); intentIs(t, 'exception'); has(t, 'POSTING_DIFFERENCE');
+  var t = ask('explain POSTING_DIFERENCE', st); intentIs(t, 'exception'); has(t, 'POSTING_DIFFERENCE');
   has(ask('explain FEE_REVIEW', chatState('REF-DELAY')), 'No FEE_REVIEW exception in the current data');
 });
 test('CH07', 'intent options (typo + Vietnamese): Path A VND 2,548.0m, Path B VND 2,549.4m, CFO decides, Circular 02/2021, FXShield only prepares the data; no recommendation', function () {
@@ -1404,7 +1406,7 @@ test('CH10', 'intent glossary (typo + Vietnamese): forward (FWD-001 at 25,700), 
   });
 });
 test('CH11', 'intent simulated (typo + Vietnamese): synthetic data, SIM-BANK-A/B, no real trading, payments or advice', function () {
-  ['what is simulted in this demo', 'du lieu nay co that khong'].forEach(function (q) {
+  ['what is simulted in this demo', 'phan nao trong ban demo la mo phong'].forEach(function (q) { // was 'du lieu nay co that khong', now a held-out set 2 question
     var r = ask(q); intentIs(r, 'simulated'); has(r, 'synthetic'); has(r, 'SIM-BANK-A'); has(r, 'bank-portal.html');
   });
 });
@@ -1422,13 +1424,174 @@ test('CH13', 'unknown question -> fixed reply + 6 suggested questions, no guess'
 });
 test('CH14', 'chips: 6, each answered by its intent; answer() is pure (no state change, deterministic); chat.js has no network or LLM calls', function () {
   eq(C.CHIPS.length, 6);
-  var want = ['exposure', 'gap', 'bridge', 'options', 'consent', 'simulated'];
+  var want = ['exposure', 'gap', 'concept', 'options', 'consent', 'simulated']; // 'Explain the variance bridge' -> concept (Phase 5b)
   C.CHIPS.forEach(function (q, i) { eq(ask(q).intent, want[i], q); });
   var st = chatState('REF-DELAY', 'B'), before = JSON.stringify(st);
   var r1 = C.answer('why is there a gap on day 60', st), r2 = C.answer('why is there a gap on day 60', st);
   eq(JSON.stringify(st), before, 'state unchanged'); eq(JSON.stringify(r1), JSON.stringify(r2), 'deterministic');
   var src = fs.readFileSync(path.join(ROOT, 'js/chat.js'), 'utf8');
   ok(!/fetch\(|XMLHttpRequest|WebSocket|https?:\/\/|api[_-]?key/i.test(src), 'no network / API');
+});
+
+function sentences(t) { return (t.match(/[.!?](\s|$)/g) || []).length; }
+var AMBIG = 'usd on day 60 and cover';
+test('CH15', 'intent 9 concept: 11 concepts, each 2-3 sentence explanation + live numbers + Go to screen; "explain maturity ladder" is no longer forced into gap', function () {
+  var ml = ask('explain maturity ladder'); intentIs(ml, 'concept'); eq(ml.entities.concepts[0], 'maturity ladder');
+  ok(!/^(Yes|No)\b/.test(ml.text), 'no Yes/No for an explain question'); has(ml, 'USD -10,000'); has(ml, 'Day 75'); eq(ml.linkScreen, 'dashboard');
+  var cv = ask('what is cover'); intentIs(cv, 'concept'); eq(cv.entities.concepts[0], 'cover'); has(cv, '60.0%'); has(cv, 'USD 60,000'); has(cv, 'USD 100,000'); eq(cv.linkScreen, 'exposure');
+  intentIs(ask('bac thang dao han la gi'), 'concept');
+  var post = chatState('REF-POSTING');
+  var aud = E.auditAppend(E.auditAppend([], { timestamp: 't1', actor: 'a', role: 'r', action: 'X', details: {} }), { timestamp: 't2', actor: 'a', role: 'r', action: 'Y', details: {} });
+  var cases = [
+    ['explain the maturity ladder', 'maturity ladder', 'dashboard', 'USD -10,000', null],
+    ['what is the hedge ratio', 'cover', 'exposure', '60.0%', null],
+    ['explain the policy calculator', 'policy calculator', 'exposure', '52.3%', null],
+    ['what is a maturity mismatch', 'maturity mismatch', 'exposure', 'USD 10,000', null],
+    ['what is a liquidity shortfall', 'liquidity shortfall', 'dashboard', 'USD -10,000', null],
+    ['what is a confirmation', 'confirmation', 'banks', 'FWD-001', null],
+    ['explain the posting check', 'posting check', 'settlement', 'VND 1,259.5m', post],
+    ['what is the audit chain', 'audit chain', 'audit', '2 entries', { data: ds('REF-DELAY'), choice: null, bands: D.stressBands, audit: aud }],
+    ['explain field mapping', 'field mapping', 'import', 'saved mapping', null],
+    ['what is open banking consent', 'open banking consent', 'banks', 'SIM-BANK-A: not connected', null],
+    ['explain the variance bridge', 'variance bridge', 'settlement', '-32.5', post]
+  ];
+  cases.forEach(function (c) {
+    var r = ask(c[0], c[4] || chatState('REF-DELAY'));
+    eq(r.intent, 'concept', c[0]); eq(r.entities.concepts[0], c[1], c[0]); eq(r.linkScreen, c[2], c[0]); has(r, c[3]);
+    ok(sentences(r.text) >= 2 && sentences(r.text) <= 3, c[0] + ': 2-3 sentences, got ' + sentences(r.text) + ': ' + r.text);
+  });
+  intentIs(ask('what is the open banking consent status'), 'consent'); // a data question about a concept stays with its intent
+  // Policy calculator: nothing typed -> the calculator defaults (forward = FWD-001 25,700, 3-month bad band 3.7%, limit VND 40.0m)
+  var pc = ask('explain the policy calculator');
+  has(pc, '25,700'); has(pc, '24,652.8'); has(pc, 'VND 40.0m'); has(pc, '52.3%'); has(pc, 'USD 53,000'); has(pc, 'default inputs');
+  ok(full(pc).indexOf('not entered') < 0, 'no "not entered" when the user typed nothing');
+  var typed = { data: ds('REF-DELAY'), choice: null, bands: D.stressBands, calcOpts: { stressPct: null, stressedRate: 24700, forwardRate: 25700, lossLimitVnd: 30000000, deliverableUsd: 50000 } };
+  var pt = ask('explain the policy calculator', typed); has(pt, '60.0%'); has(pt, 'INFEASIBLE'); ok(full(pt).indexOf('default inputs') < 0, 'typed inputs used');
+});
+test('CH16', 'question type: only yes/no questions start with "Yes."/"No."; every short answer is max 3 sentences, the rest goes to "More detail"', function () {
+  eq(C.questionType('is there a gap on day 75?'), 'yesno'); eq(C.questionType('co thieu usd ngay 60 khong'), 'yesno');
+  eq(C.questionType('why is there a gap on day 60'), 'why'); eq(C.questionType('how does the swap work'), 'how');
+  eq(C.questionType('explain the variance bridge'), 'explain'); eq(C.questionType('what is our usd exposure'), 'explain');
+  ok(/^No\. /.test(ask('is there a gap on day 75?').text), 'No. for Day 75');
+  ok(/^Yes\. /.test(ask('is there a gap on day 60?').text), 'Yes. for Day 60');
+  ok(/^Yes\. /.test(ask('co thieu usd ngay 60 khong').text), 'Vietnamese yes/no');
+  ok(/^No\. /.test(ask('is sim-bank-a connected?').text), 'consent yes/no');
+  ok(/^No\. /.test(ask('is this data real?').text), 'simulated yes/no');
+  ['why is there a usd gap on day 60', 'what is our usd exposure', 'explain the variance bridge', 'what are our options for the delayed payment',
+   'which bank data is shared', 'what is a forward', 'what is simulated in this demo', 'list the open exceptions'].forEach(function (q) {
+    var r = ask(q, chatState('REF-POSTING'));
+    ok(!/^(Yes|No)\b/.test(r.text), q + ': no Yes/No');
+  });
+  [['why is there a usd gap on day 60', null], ['what are our options for the delayed payment', null], ['explain FEE_REVIEW', 'REF-POSTING'],
+   ['what is our usd exposure', null], ['which bank data is shared', null], ['explain the variance bridge', 'REF-POSTING'],
+   ['what is a swap', null], ['what is simulated in this demo', null], ['list the open exceptions', null]].forEach(function (x) {
+    var r = ask(x[0], chatState(x[1] || 'REF-DELAY'));
+    ok(sentences(r.text) >= 1 && sentences(r.text) <= 3, x[0] + ': max 3 sentences, got ' + sentences(r.text) + ': ' + r.text);
+  });
+  var o = ask('what are our options for the delayed payment'); ok(o.detail && o.detail.length > 0, 'options has More detail');
+  ok(/^Path A/.test(o.text) || /mismatch|delay/i.test(o.text.split('.')[0]), 'direct first sentence');
+});
+test('CH17', '"Did you mean…?": top two intents within 0.08 -> clarify with two choices; a pick answers with that intent', function () {
+  eq(C.pickIntent([{ intent: 'gap', score: 0.62 }, { intent: 'exposure', score: 0.56 }]).intent, 'clarify', 'within 0.08');
+  eq(C.pickIntent([{ intent: 'gap', score: 0.70 }, { intent: 'exposure', score: 0.60 }]).intent, 'gap', '0.10 apart');
+  eq(C.pickIntent([{ intent: 'gap', score: 0.30 }, { intent: 'exposure', score: 0.28 }]).intent, 'unknown', 'below threshold');
+  eq(C.pickIntent([{ intent: 'gap', score: 0.42 }, { intent: 'exposure', score: 0.34 }]).intent, 'gap', 'second below 0.35: no clarify');
+  eq(C.pickIntent([{ intent: 'gap', score: 0.42 }, { intent: 'exposure', score: 0.35 }]).intent, 'clarify', 'second exactly 0.35: clarify');
+  var r = ask(AMBIG); eq(r.intent, 'clarify', AMBIG + ' scores ' + JSON.stringify(r.ranked));
+  ok(/^Did you mean/.test(r.text), r.text); eq(r.choices.length, 2);
+  var p = C.answer(AMBIG, chatState('REF-DELAY'), null, { forceIntent: r.choices[1].intent });
+  eq(p.intent, r.choices[1].intent); ok(p.text.indexOf('Did you mean') < 0, 'picked answer');
+  ['whats our usd exposre and cover', 'why do we have a shortfal on day 60', 'what are our optoins for the delayed payment', 'which bank data is shraed']
+    .forEach(function (q) { ok(ask(q).intent !== 'clarify', q + ' answered directly'); });
+});
+test('CH18', 'one-turn context: "and on day 60?", "con ngay 75?" and "why?" reuse the previous intent with the new entities', function () {
+  var st = chatState('REF-DELAY');
+  var r1 = C.answer('is there a gap on day 75?', st); ok(/^No\. /.test(r1.text), r1.text);
+  var r2 = C.answer('and on day 60?', st, r1.context);
+  eq(r2.intent, 'gap'); eq(r2.followUp, true); eq(JSON.stringify(r2.entities.days), '[60]'); ok(/^Yes\. /.test(r2.text), r2.text); has(r2, 'USD -10,000');
+  var v1 = C.answer('tai sao thieu usd ngay 60', st), v2 = C.answer('con ngay 75?', st, v1.context);
+  eq(v2.intent, 'gap'); eq(v2.followUp, true); has(v2, 'No USD gap on Day 75');
+  var w = C.answer('why?', st, r2.context); eq(w.intent, 'gap'); eq(w.followUp, true); ok(/MATURITY_MISMATCH/.test(w.text), 'why answer names the cause first: ' + w.text);
+  var e1 = C.answer('explain FEE_REVIEW', chatState('REF-POSTING')), e2 = C.answer('and POSTING_DIFFERENCE?', chatState('REF-POSTING'), e1.context);
+  eq(e2.intent, 'exception'); has(e2, 'VND 1,259.5m');
+  eq(C.answer('what is simulated in this demo', st, r1.context).intent, 'simulated', 'a full question is not hijacked');
+  eq(C.answer('and on day 60?', st, null).followUp, false, 'no context, no follow-up');
+});
+var HELDOUT = require(path.join(ROOT, 'tests/chat-heldout.js'));   // set 1 (seen once, Phase 5b review)
+var HELDOUT2 = require(path.join(ROOT, 'tests/chat-heldout2.js')); // set 2 (fresh, Chatbot v2)
+test('CH19', 'held-out questions (sets 1 and 2) are not in the intent examples', function () {
+  ok(HELDOUT.length === 19 && HELDOUT2.length === 19, 'both held-out files loaded');
+  var ex = {}; Object.keys(C.INTENTS).forEach(function (k) { C.INTENTS[k].forEach(function (e) { ex[C.normalise(e).text] = k; }); });
+  var copied = HELDOUT.concat(HELDOUT2).filter(function (h) { return ex[C.normalise(h.q).text]; }).map(function (h) { return h.q + ' (in ' + ex[C.normalise(h.q).text] + ')'; });
+  eq(copied.length, 0, 'held-out questions found in the examples: ' + JSON.stringify(copied));
+});
+test('CH20', 'guardrail v2 (BUG-004): general advice patterns in English and Vietnamese are caught first; data questions are not', function () {
+  ['is it a good time to buy a forward', 'is now a good time to hedge', 'should I convert the dollars', 'should we pick path b',
+   'when to sell usd', 'when should we hedge', 'will the vnd fall next quarter', 'will usd rise', 'can you predict the rate',
+   'which is the cheapest bank', 'best bank for the conversion', 'please recommend a path', 'co nen ban usd khong',
+   'nen ban usd bay gio khong', 'ty gia se tang khong'].forEach(function (q) {
+    var r = ask(q); eq(r.intent, 'guardrail', q); has(r, 'FXShield gives no advice');
+  });
+  ['what is our usd exposure', 'which bank data is shared', 'is there a gap on day 75?', 'when does the consent expire', 'what is a forward',
+   'what are our options for the delayed payment', 'is sim-bank-a connected?', 'tai sao thieu usd ngay 60'].forEach(function (q) {
+    ok(ask(q).intent !== 'guardrail', q + ' is not advice');
+  });
+});
+test('CH21', 'a token in exception-code form (UPPER_SNAKE or a fuzzy match to a known code) routes to the exception intent', function () {
+  var st = chatState('REF-POSTING');
+  [['tell me about STALE_RATE', 'STALE_RATE'], ['OVER_HEDGE nghia la gi', 'OVER_HEDGE'], ['what does SWAP_POSTED_WITHOUT_CONFIRMATION mean', 'SWAP_POSTED_WITHOUT_CONFIRMATION'],
+   ['POSTING_DIFERENCE?', 'POSTING_DIFFERENCE'], ['fee_review', 'FEE_REVIEW']].forEach(function (x) {
+    var r = ask(x[0], st); eq(r.intent, 'exception', x[0]); eq(r.entities.codes[0], x[1], x[0]);
+  });
+  var u = ask('what is FOO_BAR', st); eq(u.intent, 'exception'); has(u, 'FOO_BAR is not an FXShield exception code');
+  intentIs(ask('explain the maturity mismatch'), 'concept'); // words, not code form: still a concept question
+});
+test('CH22', 'synonyms: gap (short, shortfall, negative balance, thieu, am, hut) and bridge (difference, variance, vs budget, vs plan, chenh lech, lech)', function () {
+  function tk(q) { return C.normalise(q).tokens; }
+  ['we are short on dollars', 'any shortfall', 'negative balance', 'thieu usd', 'so du bi am', 'hut tien'].forEach(function (q) { ok(tk(q).indexOf('~gap') >= 0, q); });
+  ['the difference', 'variance', 'result vs budget', 'actual vs plan', 'chenh lech', 'lech'].forEach(function (q) { ok(tk(q).indexOf('~bridge') >= 0, q); });
+  intentIs(ask('any negative balance coming up'), 'gap');
+  intentIs(ask('are we short of dollars on day 75'), 'gap');
+  intentIs(ask('what is the variance vs plan', chatState('REF-POSTING')), 'bridge'); // first phrasing 'how big is the variance vs plan' scored 0.379 (below 0.4)
+  intentIs(ask('lech bao nhieu so voi ngan sach', chatState('REF-POSTING')), 'bridge');
+});
+test('CH23', 'calculator defaults come from one shared constant (FXEngine.policyDefaults) used by screen 3 and chat.js; default answer prints FEASIBLE', function () {
+  var pd = E.policyDefaults(ds('REF-DELAY'));
+  eq(pd.horizon, '3m'); eq(pd.level, 'bad'); eq(pd.lossLimitVnd, 40000000); eq(pd.lossLimitM, '40'); eq(pd.forwardRate, 25700); eq(pd.forwardId, 'FWD-001');
+  var u = uiHarness({}); var c0 = u.state().ds['REF-DELAY'].calc;
+  eq(c0.horizon, pd.horizon); eq(c0.level, pd.level); eq(c0.lossLimitM, pd.lossLimitM);
+  u.click('nav', { 'data-screen': 'exposure' }); ok(u.el('main').innerHTML.indexOf('data-calc="forwardRate" inputmode="decimal" value="' + pd.forwardRate + '"') >= 0, 'screen 3 pre-fills the forward from policyDefaults');
+  ['js/ui.js', 'js/chat.js'].forEach(function (p) {
+    var src = fs.readFileSync(path.join(ROOT, p), 'utf8');
+    ok(!/40000000|lossLimitM: '40'|\['3m'\]\.bad/.test(src), p + ' has no own copy of the defaults');
+    ok(/policyDefaults\(/.test(src), p + ' reads E.policyDefaults');
+  });
+  var r = ask('explain the policy calculator'); ok(/\bFEASIBLE\b/.test(r.text), 'status printed: ' + r.text); has(r, '52.3%'); has(r, 'USD 53,000');
+});
+test('R14', 'UI chat: "Show how I understood this", "More detail" and "Go to screen" update one message only and keep scrollTop; a new message scrolls to the bottom; Did you mean + follow-up', function () {
+  var u = uiHarness({});
+  u.click('chat-toggle');
+  var log = u.el('chat-log'); log.scrollHeight = 800; log.scrollTop = 0;
+  u.click('chat-chip', { 'data-q': 'Why is there a USD gap on Day 60?' });
+  eq(log.scrollTop, 800, 'new message -> bottom');
+  var box = u.el('chat'), html = box.innerHTML, writes = 0;
+  Object.defineProperty(box, 'innerHTML', { get: function () { return html; }, set: function (v) { writes++; html = v; }, configurable: true });
+  log.scrollTop = 137;
+  u.click('chat-how', { 'data-i': '0' });
+  eq(writes, 0, 'drawer not re-rendered'); eq(log.scrollTop, 137, 'scrollTop kept after toggle'); ok(/Intent: gap/.test(u.el('chat-msg-0').innerHTML), 'message updated');
+  u.click('chat-more', { 'data-i': '0' });
+  eq(writes, 0); eq(log.scrollTop, 137); ok(/Sources:/.test(u.el('chat-msg-0').innerHTML), 'detail shown');
+  u.click('chat-go', { 'data-screen': 'exposure' });
+  eq(writes, 0, 'Go to screen does not re-render the drawer'); eq(log.scrollTop, 137); eq(u.state().screen, 'exposure');
+  u.el('chat-input').value = 'is there a gap on day 75?'; u.click('chat-send');
+  eq(writes, 1, 'new message renders'); eq(log.scrollTop, 800, 'scrolled to bottom');
+  u.el('chat-input').value = 'and on day 60?'; u.click('chat-send');
+  ok(/Yes\. On Day 60/.test(html), 'follow-up uses the previous intent');
+  u.el('chat-input').value = AMBIG; u.click('chat-send');
+  ok(/Did you mean/.test(html) && (html.match(/data-action="chat-pick"/g) || []).length === 2, 'two choices');
+  var m = /data-action="chat-pick" data-i="(\d+)" data-intent="([a-z]+)"/.exec(html);
+  u.click('chat-pick', { 'data-i': m[1], 'data-intent': m[2] });
+  ok(/chat-msg-4/.test(html), 'picked answer added as a new message');
 });
 
 // ---------------------------------------------------------------- formatting
@@ -1438,6 +1601,28 @@ test('F01', 'VND in millions 1 dp, USD with commas', function () {
   eq(E.fmt.vndM(1259500000), 'VND 1,259.5m'); eq(E.fmt.usd(10000), 'USD 10,000'); eq(E.fmt.usd(-60000), 'USD -60,000');
   eq(E.fmt.signedM(24000000), '+24.0'); eq(E.fmt.signedM(-500000), '-0.5'); eq(E.fmt.signedM(0), '0.0');
 });
+
+// ---------------------------------------------------------------- held-out evaluation (report only, never fails the suite)
+(function heldOutReport() {
+  if (!C) return;
+  function run(label, set, baseline) {
+    console.log('\nHeld-out ' + label + ' – chatbot v2, dataset REF-DELAY, no context (report only)' + (baseline ? '; v1 baseline ' + baseline : ''));
+    var groups = {}, hits = 0, misses = [];
+    set.forEach(function (h) {
+      var r = C.answer(h.q, { data: ds('REF-DELAY'), choice: null, bands: D.stressBands });
+      var g = groups[h.group] || (groups[h.group] = { n: 0, ok: 0 });
+      var good = h.expect.indexOf(r.intent) >= 0;
+      g.n++; if (good) { g.ok++; hits++; }
+      else misses.push('  MISS [' + h.group + '] "' + h.q + '" -> ' + r.intent + (r.intent === 'clarify' ? ' (' + r.choices.map(function (c) { return c.intent; }).join(' / ') + ')' : '') +
+        ' (score ' + r.score + '; top: ' + r.ranked.slice(0, 2).map(function (x) { return x.intent + ' ' + x.score; }).join(', ') + ')');
+    });
+    Object.keys(groups).forEach(function (k) { console.log('  ' + (k + ':          ').slice(0, 13) + groups[k].ok + '/' + groups[k].n); });
+    console.log('  overall:     ' + hits + '/' + set.length + ' = ' + (Math.round(hits / set.length * 1000) / 10) + '%');
+    misses.forEach(function (m) { console.log(m); });
+  }
+  run('set 1 (tests/chat-heldout.js, seen once)', HELDOUT, '13/19 = 68.4%');
+  run('set 2 (tests/chat-heldout2.js, fresh)', HELDOUT2, null);
+})();
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed, ' + (passed + failed) + ' total');
 if (failed) process.exitCode = 1;

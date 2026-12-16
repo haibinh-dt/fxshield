@@ -233,6 +233,7 @@ tr.total td { border-top: 2px solid var(--line); }
 .chat-a.guard { background: var(--medium-soft); }
 .chat-a .btn-row { margin-top: 6px; }
 .chat-how { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); color: var(--muted); font-family: var(--mono); }
-.chat-debug { display: block; padding: 0 12px; }
+.chat-detail { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.chat-a .chip { margin-right: 4px; }
 .chat-input-row { display: flex; gap: 6px; padding: 8px 12px 12px; }
 .chat-input-row input { flex: 1; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; font: 14px var(--font); }

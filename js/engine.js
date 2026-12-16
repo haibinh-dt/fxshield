@@ -522,6 +522,14 @@
       existingHedgeUsd: Math.abs(x.hedgedUsd)
     };
   }
+  // Policy calculator defaults: ONE place, read by screen 3 (ui.js) and by the chatbot (chat.js) so they cannot drift.
+  // The forward default is the first forward's contract rate (FWD-001 25,700 in the reference data).
+  var POLICY_DEFAULTS = { horizon: '3m', level: 'bad', lossLimitVnd: 40000000 };
+  function policyDefaults(d) {
+    var f = d && d.forwards && d.forwards.length ? d.forwards[0] : null;
+    return { horizon: POLICY_DEFAULTS.horizon, level: POLICY_DEFAULTS.level, lossLimitVnd: POLICY_DEFAULTS.lossLimitVnd,
+      lossLimitM: String(POLICY_DEFAULTS.lossLimitVnd / 1e6), forwardRate: f ? f.rate : null, forwardId: f ? f.id : null };
+  }
   function policyCover(p) {
     var Q = p.exposureUsd, s = p.direction === 'PAYABLE' ? -1 : 1;
     var existing = p.existingHedgeUsd || 0;
@@ -876,7 +884,7 @@
     buildExposure: buildExposure, buildLadder: buildLadder, detectExceptions: detectExceptions,
     computeMismatches: computeMismatches, swapConfirmed: swapConfirmed, receiptMatches: receiptMatches, observedThroughDay: observedThroughDay, newHedgeMaturityDay: newHedgeMaturityDay, swapFarLegDay: swapFarLegDay,
     tenorOk: tenorOk, deliverableUsd: deliverableUsd,
-    stressedRate: stressedRate, policyInputs: policyInputs, policyCover: policyCover, maturityOptions: maturityOptions,
+    stressedRate: stressedRate, policyInputs: policyInputs, policyCover: policyCover, POLICY_DEFAULTS: POLICY_DEFAULTS, policyDefaults: policyDefaults, maturityOptions: maturityOptions,
     settle: settle, varianceBridge: varianceBridge, validateConfirmation: validateConfirmation,
     openingBalancesFromDataset: openingBalancesFromDataset, resolvePath: resolvePath, bridgeSteps: bridgeSteps,
     analyse: analyse, parseNumber: parseNumber, parseVndM: parseVndM,
