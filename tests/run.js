@@ -1187,6 +1187,7 @@ test('R08', 'UI: pop-up blocked -> fallback link + download-and-import explained
   var html = u.el('main').innerHTML;
   ok(/Pop-up blocked/.test(html) && /href="bank-portal\.html\?entity=SYN-GARMENT/.test(html), 'fallback link');
   ok(/Download confirmation \(\.json\)/.test(html) && /Import &amp; mapping/.test(html) && /Forward confirmations/.test(html), 'notice explains download + screen 2 import');
+  ok(!/screen \d/i.test(html), 'no screen numbers in the pop-up notice');
   ok(!/paste-conf|paste-confirmation/.test(html), 'no paste box');
   var conf = u.ctx.FXOpenAPI.createConfirmation(u.ctx.FXOpenAPI.handoffPayload(u.state().ds['REF-DELAY'].data), { usd: 10000, nearDay: 60, farDay: 75 }, D.ts(45, '10:20'));
   u.change('sel-role', 'ACCOUNTANT'); u.click('nav', { 'data-screen': 'import' });
@@ -1270,6 +1271,7 @@ test('R11', 'bank-portal.html (stub DOM): red banner; sign in as SYN-GARMENT aut
   eq(JSON.parse(u.downloads.blob.text).id, 'SWP-INV-001-D60-D75', 'file holds the confirmation');
   var u2 = run(null); u2.click('sign-in'); u2.click('confirm');
   ok(/not reachable/.test(u2.el('app').innerHTML) && /Import &amp; mapping/.test(u2.el('app').innerHTML), 'fallback advice: download and import on screen 2');
+  ok(!/screen \d/i.test(u2.el('app').innerHTML), 'no screen numbers in the bank fallback advice');
   var u3 = run(null, '');
   ok(u3.el('app').innerHTML.indexOf('No hand-off request – open this platform from FXShield') >= 0, 'no hand-off');
   ok(!/Sign in/.test(u3.el('app').innerHTML), 'nothing to sign in to');
@@ -1293,7 +1295,7 @@ test('R13', 'UI chat drawer: open, 6 chips, chip answer with "Go to screen", gua
   ok(/Ask FXShield/.test(html), 'drawer'); eq((html.match(/data-action="chat-chip"/g) || []).length, 6, '6 chips');
   u.click('chat-chip', { 'data-q': 'Why is there a USD gap on Day 60?' });
   html = u.el('chat').innerHTML;
-  ok(/USD -10,000/.test(html), 'answer'); ok(/data-action="chat-go" data-screen="dashboard"/.test(html) && /Go to screen/.test(html), 'go link');
+  ok(/USD -10,000/.test(html), 'answer'); ok(/data-action="chat-go" data-screen="dashboard">Go to Dashboard</.test(html) && !/screen \d/i.test(html), 'go link names the screen, no number');
   ok(!/Intent: gap/.test(html), 'debug hidden by default');
   u.click('chat-how', { 'data-i': '0' }); ok(/Intent: gap/.test(u.el('chat-msg-0').innerHTML) && /score/.test(u.el('chat-msg-0').innerHTML), 'how I understood this');
   u.el('chat-input').value = 'Should we hedge more?'; u.click('chat-send');

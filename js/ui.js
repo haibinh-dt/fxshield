@@ -118,6 +118,10 @@
     var s = slice();
     document.getElementById('sel-dataset').value = state.datasetId;
     document.getElementById('sel-role').value = state.role;
+    ['ACCOUNTANT', 'CFO'].forEach(function (r) { // segmented role control in the sidebar mirrors #sel-role
+      var b = document.getElementById('role-seg-' + r);
+      if (b) b.className = 'seg' + (state.role === r ? ' active' : '');
+    });
     document.getElementById('asof').textContent = 'As of Day ' + s.data.asOf.day + ' · ' + s.data.entity;
     if (!canSee(state.screen)) state.screen = 'dashboard';
     renderNav();
@@ -132,11 +136,24 @@
     main.innerHTML = html;
     if (state.screen === 'exposure') renderCalcResult();
   }
+  // Inline 16px icons for the sidebar (stroke = currentColor). Presentation only.
+  var NAV_ICON = {
+    dashboard: '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>',
+    import: '<path d="M8 2v8M5 7l3 3 3-3M2.5 10.5v3h11v-3"/>',
+    exposure: '<path d="M2 13.5h12M3 11l3-3.5 2.5 2L13 4.5M10 4.5h3v3"/>',
+    banks: '<path d="M2 6h12L8 2.5 2 6zM3.5 6.5v5M6.5 6.5v5M9.5 6.5v5M12.5 6.5v5M2 13.5h12"/>',
+    settlement: '<path d="M2.5 5h10M10 2.5 12.5 5 10 7.5M13.5 11h-10M6 8.5 3.5 11 6 13.5"/>',
+    exceptions: '<path d="M8 2.2 14.2 13H1.8L8 2.2zM8 6.5v3M8 11.2v.3"/>',
+    audit: '<path d="M4 2.5h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1zM5.5 6h5M5.5 8.5h5M5.5 11h3"/>'
+  };
+  function navIcon(id) {
+    return '<svg class="nav-ico" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (NAV_ICON[id] || '') + '</svg>';
+  }
   function renderNav() {
     var nav = document.getElementById('nav');
     nav.innerHTML = SCREENS.filter(function (x) { return canSee(x.id); }).map(function (x) {
       return '<button type="button" data-action="nav" data-screen="' + x.id + '" class="' + (state.screen === x.id ? 'active' : '') + '">' +
-        '<span class="num">' + x.n + '</span>' + esc(x.label) + '</button>';
+        navIcon(x.id) + '<span class="nav-label">' + esc(x.label) + '</span></button>';
     }).join('') + '<div class="role-note">Signed in as <b>' + esc(ROLE_LABEL[state.role]) + '</b> (simulated).' +
       (state.role === 'CFO' ? ' Approvals are on the Dashboard.' : '') + '</div>';
   }
@@ -145,65 +162,75 @@
   function dashboardView(a) {
     var k = a.kpis, s = slice();
     var outcomeLabel = k.outcomeKind === 'ACTUAL' ? 'Actual VND (bank-recorded)' : 'Projected VND outcome';
+    var mediumOpen = a.exceptions.filter(function (e) { return isOpen(e) && e.severity === 'MEDIUM'; }).length; // a count for display, not a finance number
+    var outcomePill = k.outcomeVnd == null ? statusBadge(k.status) : (k.pendingBankConfirmation ? statusBadge('AWAITING_BANK_CONFIRMATION') : badge(k.outcomeKind, k.outcomeKind === 'ACTUAL' ? 'ok' : 'info'));
     var cards = [
       kpi('Net USD exposure', usd(k.netUsd), esc(a.exposure.byObligation.map(function (o) { return o.id; }).join(', ')) || 'No obligations'),
-      kpi('Forward cover', fmt.num(k.coverPct, 1) + '%', usd(a.exposure.hedgedUsd) + ' hedged'),
+      kpi('Forward cover', fmt.num(k.coverPct, 1) + '%', usd(a.exposure.hedgedUsd) + ' hedged', false,
+        '<div class="k-meter" aria-hidden="true"><span style="width:' + Math.max(0, Math.min(100, k.coverPct || 0)) + '%"></span></div>'),
       kpi('Unhedged USD', usd(k.residualUsd), 'Open to market moves'),
       kpi('Budget VND', vndM(k.budgetVnd), 'At budget rate'),
       kpi(k.minBalanceUsd < 0 ? 'USD shortfall' : 'Lowest USD balance', usd(k.minBalanceUsd),
         k.minBalanceDay == null ? 'Opening balance' : 'On ' + day(k.minBalanceDay), k.minBalanceUsd < 0),
-      kpi('Open exceptions', String(k.openExceptions), k.highExceptions + ' HIGH', k.highExceptions > 0),
+      kpi('Open exceptions', String(k.openExceptions),
+        badge(k.highExceptions + ' HIGH', k.highExceptions ? 'HIGH' : 'zero') + ' ' + badge(mediumOpen + ' MEDIUM', mediumOpen ? 'MEDIUM' : 'zero'), k.highExceptions > 0),
       k.outcomeVnd == null
-        ? kpi('Projected VND outcome', 'Pending', k.status === 'AWAITING_DECISION' ? 'Awaiting CFO decision' : esc(k.status))
+        ? kpi('Projected VND outcome', 'Pending', k.status === 'AWAITING_DECISION' ? 'Awaiting CFO decision' : esc(k.status), false, '', outcomePill)
         : (k.swapConfirmationMissing
-          ? kpi('Bank-recorded VND', vndM(k.outcomeVnd), 'swap confirmation missing · vs budget ' + fmt.signedM(k.varianceVnd) + 'm', true)
+          ? kpi('Bank-recorded VND', vndM(k.outcomeVnd), 'swap confirmation missing · vs budget ' + fmt.signedM(k.varianceVnd) + 'm', true, '', outcomePill)
         : (k.pendingBankConfirmation
-          ? kpi('Projected VND outcome', vndM(k.outcomeVnd), 'Path ' + a.path + ', pending bank confirmation · vs budget ' + fmt.signedM(k.varianceVnd) + 'm')
-          : kpi(outcomeLabel, vndM(k.outcomeVnd), 'vs budget ' + fmt.signedM(k.varianceVnd) + 'm · ' + (a.path === 'NONE' ? 'standard' : 'Path ' + a.path))))
+          ? kpi('Projected VND outcome', vndM(k.outcomeVnd), 'Path ' + a.path + ', pending bank confirmation · vs budget ' + fmt.signedM(k.varianceVnd) + 'm', false, '', outcomePill)
+          : kpi(outcomeLabel, vndM(k.outcomeVnd), 'vs budget ' + fmt.signedM(k.varianceVnd) + 'm · ' + (a.path === 'NONE' ? 'standard' : 'Path ' + a.path), false, '', outcomePill)))
     ];
     var open = a.exceptions.filter(isOpen);
     var top = open.slice(0, 3);
+    var isCfo = state.role === 'CFO';
     return '<h1>Dashboard</h1><p class="lede">' + esc(s.data.name) + '</p>' +
+      (isCfo ? approvalsPanel(a) : '') +
       '<div class="kpis">' + cards.join('') + '</div>' +
-      '<div class="grid-2">' +
+      '<div class="grid-2 dash-grid">' +
         '<div class="card"><div class="card-head"><h2>USD maturity ladder</h2><span class="muted small">Cumulative USD balance across banks</span></div>' +
           ladderChart(a.ladder) + '</div>' +
         '<div class="card"><div class="card-head"><h2>Top exceptions</h2><span class="muted small">' + open.length + ' open · ' +
           (a.exceptions.length - open.length) + ' resolved</span></div>' +
-          (top.length ? top.map(function (e) { return exceptionCard(e, true); }).join('') : '<p class="muted">No open exceptions.</p>') +
+          (top.length ? '<div class="exlist">' + top.map(function (e) { return exceptionRow(e); }).join('') + '</div>' : '<p class="muted">No open exceptions.</p>') +
           (state.role === 'ACCOUNTANT' && open.length ? '<button type="button" class="btn btn-ghost btn-sm" data-action="nav" data-screen="exceptions">All exceptions</button>' : '') +
         '</div>' +
       '</div>' +
-      approvalsPanel(a) +
-      (state.role === 'CFO' ? bankPlatformCard() : '');
+      (isCfo ? '' : approvalsPanel(a)) +
+      (isCfo ? bankPlatformCard() : '');
   }
-  function kpi(label, value, sub, alert) {
-    return '<div class="kpi' + (alert ? ' alert' : '') + '"><div class="k-label">' + esc(label) + '</div>' +
-      '<div class="k-value num">' + value + '</div><div class="k-sub">' + sub + '</div></div>';
+  function kpi(label, value, sub, alert, extra, pill) {
+    return '<div class="kpi' + (alert ? ' alert' : '') + '"><div class="k-head"><div class="k-label">' + esc(label) + '</div>' + (pill || '') + '</div>' +
+      '<div class="k-value num">' + value + '</div>' + (extra || '') + '<div class="k-sub">' + sub + '</div></div>';
   }
   function ladderChart(l) {
     var cols = [{ label: 'Opening', balanceUsd: l.openingUsd, opening: true }].concat(l.days.map(function (d) {
       return { label: day(d.day), balanceUsd: d.balanceUsd, inflowUsd: d.inflowUsd, outflowUsd: d.outflowUsd };
     }));
-    // Geometry only: scale bars to a 180px chart; positive above the axis, negative (shortfall) below.
-    var H = 180, maxPos = 0, maxNeg = 0;
+    // Geometry only: bars scaled to H px; one shared zero line; LBL px reserved for the value label above/below a bar.
+    var H = 150, LBL = 24, maxPos = 0, maxNeg = 0;
     cols.forEach(function (c) { maxPos = Math.max(maxPos, c.balanceUsd); maxNeg = Math.max(maxNeg, -c.balanceUsd); });
     var span = Math.max(maxPos + maxNeg, 1), posH = Math.round(H * maxPos / span), negH = H - posH;
-    var html = '<div class="ladder">' + cols.map(function (c) {
-      var short = c.balanceUsd < 0;
+    var top = posH + LBL, bottom = negH + (maxNeg > 0 ? LBL : 6);
+    var plot = '<div class="lplot" style="height:' + (top + bottom) + 'px"><div class="lzero" style="top:' + top + 'px"></div>' + cols.map(function (c) {
+      var short = c.balanceUsd < 0, zero = c.balanceUsd === 0;
       var h = Math.round(H * Math.abs(c.balanceUsd) / span);
       var bar = '<div class="lbar' + (short ? ' short' : '') + (c.opening ? ' open' : '') + '" style="height:' + h + 'px"></div>';
-      var val = '<div class="lval' + (short ? ' short' : '') + '">' + (short ? 'Shortfall ' : '') + usd(c.balanceUsd) + '</div>';
-      return '<div class="lcol">' + (short ? '' : val) +
-        '<div class="pos" style="height:' + posH + 'px">' + (short ? '' : bar) + '</div>' +
-        '<div class="neg" style="height:' + negH + 'px">' + (short ? bar : '') + '</div>' + (short ? val : '') +
-        '<div class="llabel">' + esc(c.label) + '</div>' +
-        (c.opening ? '<div class="lflows">All banks</div>' :
-          '<div class="lflows">In ' + usd(c.inflowUsd) + '<br>Out ' + usd(c.outflowUsd) + '</div>') +
-        '</div>';
+      var val = zero ? '<div class="lval zero">0</div>'
+        : '<div class="lval' + (short ? ' short' : '') + '">' + (short ? 'Shortfall ' : '') + usd(c.balanceUsd) + '</div>';
+      return '<div class="lcol">' +
+        '<div class="pos" style="height:' + top + 'px">' + (short ? '' : val + (zero ? '' : bar)) + '</div>' +
+        '<div class="neg" style="height:' + bottom + 'px">' + (short ? bar + val : '') + '</div></div>';
     }).join('') + '</div>';
-    return html + '<div class="legend"><span><i class="sw" style="background:var(--accent)"></i>USD balance</span>' +
-      '<span><i class="sw" style="background:#000"></i>Shortfall (negative balance)</span>' +
+    var axis = '<div class="laxis">' + cols.map(function (c) {
+      return '<div class="lcol"><div class="llabel">' + esc(c.label) + '</div>' +
+        (c.opening ? '<div class="lflows">All banks</div>' :
+          '<div class="lflows">In ' + usd(c.inflowUsd) + '<br>Out ' + usd(c.outflowUsd) + '</div>') + '</div>';
+    }).join('') + '</div>';
+    return '<div class="ladder">' + plot + axis + '</div>' +
+      '<div class="legend"><span><i class="sw" style="background:var(--chart-pos)"></i>USD balance</span>' +
+      '<span><i class="sw" style="background:var(--chart-short)"></i>Shortfall (negative balance)</span>' +
       '<span>Receipts are counted before deliveries on the same day.</span></div>';
   }
 
@@ -264,7 +291,7 @@
         (isCfo && pending ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-action="ack-exception" data-id="' + esc(id) + '">Acknowledge</button></div>' : '') +
         '</div>');
     });
-    return '<div class="card"><div class="card-head"><h2>CFO approvals</h2><span class="muted small">' +
+    return '<div class="card approvals' + (isCfo ? ' approvals-cfo' : '') + '"><div class="card-head"><h2>CFO approvals</h2><span class="muted small">' +
       (isCfo ? 'Decisions are written to the audit log with role and time' : 'Read-only for ' + esc(ROLE_LABEL[state.role])) + '</span></div>' +
       (items.length ? items.join('') : '<p class="muted">Nothing waiting for the CFO.</p>') + '</div>';
   }
@@ -455,24 +482,26 @@
   }
   function waterfall(steps) {
     if (!steps.length) return '<p class="muted">No bridge available.</p>';
-    // Geometry only: map VND values to % positions on a truncated axis.
+    // Geometry only: map VND values to % heights on a truncated axis (bottom = lo).
     var vals = [];
     steps.forEach(function (s) { vals.push(s.end); if (s.type === 'delta') vals.push(s.start); });
     var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
     var pad = (hi - lo) * 0.25 || Math.abs(hi) * 0.01 || 1;
     lo -= pad; hi += pad;
     function pos(v) { return (v - lo) / (hi - lo) * 100; }
-    return '<div class="wf">' + steps.map(function (s) {
-      var left, width, cls;
-      if (s.type === 'total') { left = 0; width = pos(s.end); cls = 'total'; }
+    return '<div class="wf">' + steps.map(function (s, i) {
+      var bottom, height, cls;
+      if (s.type === 'total') { bottom = 0; height = pos(s.end); cls = 'total'; }
       else {
-        left = pos(Math.min(s.start, s.end)); width = Math.abs(pos(s.end) - pos(s.start));
+        bottom = pos(Math.min(s.start, s.end)); height = Math.abs(pos(s.end) - pos(s.start));
         cls = s.vnd > 0 ? 'up' : (s.vnd < 0 ? 'down' : 'zero');
       }
       var val = s.type === 'total' ? vndM(s.vnd) : fmt.signedM(s.vnd) + 'm';
-      return '<div class="wf-row ' + s.type + '"><div class="wf-label">' + esc(s.label) + '</div>' +
-        '<div class="wf-track"><div class="wf-bar ' + cls + '" style="left:' + left.toFixed(2) + '%;width:' + width.toFixed(2) + '%"></div></div>' +
-        '<div class="wf-val">' + val + '</div></div>';
+      var link = i < steps.length - 1 ? '<div class="wf-link" style="bottom:' + pos(s.end).toFixed(2) + '%"></div>' : '';
+      return '<div class="wf-row ' + s.type + '">' +
+        '<div class="wf-track"><div class="wf-bar ' + cls + '" style="bottom:' + bottom.toFixed(2) + '%;height:' + height.toFixed(2) + '%">' +
+          '<div class="wf-val">' + val + '</div></div>' + link + '</div>' +
+        '<div class="wf-label">' + esc(s.label) + '</div></div>';
     }).join('') + '</div>';
   }
 
@@ -490,6 +519,24 @@
       (canSend ? '<div class="btn-row"><button type="button" class="btn btn-ghost btn-sm" data-action="send-exception" data-id="' + esc(e.id) + '">Send to CFO</button></div>' : '') +
       (e.type === 'LIQUIDITY_SHORTFALL' && e.status !== 'RESOLVED' && !e.linkedTo && state.role === 'ACCOUNTANT' && !!OA.handoffPayload(s.data, { choice: s.choice })
         ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-action="open-portal" data-from="shortfall">Request term-change swap on SIM-BANK platform</button></div>' : '') +
+      '</div>';
+  }
+  // Dashboard list row: same content and actions as exceptionCard(e, true), laid out as one compact row.
+  function exceptionRow(e) {
+    var s = slice(), escd = s.escalations[e.id];
+    var canSend = state.role === 'ACCOUNTANT' && e.status === 'OPEN' && !escd;
+    var portal = e.type === 'LIQUIDITY_SHORTFALL' && e.status !== 'RESOLVED' && !e.linkedTo && state.role === 'ACCOUNTANT' && !!OA.handoffPayload(s.data, { choice: s.choice });
+    var amt = (e.usd != null ? '<div>' + usd(e.usd) + '</div>' : '') + (e.vnd != null ? '<div>' + vndM(e.vnd) + '</div>' : '');
+    return '<div class="exrow ' + esc(e.severity) + '">' +
+      '<div class="exrow-top">' + badge(e.severity, e.severity + ' sev') + '<span class="ex-title">' + esc(e.type) + '</span>' +
+        '<span class="exrow-amt num">' + amt + '</span></div>' +
+      '<div class="exrow-sub"><div class="ex-meta">' + day(e.day) + ' · owner ' + esc(e.owner) + ' · sources ' + esc(e.sourceIds.join(', ')) + '</div>' +
+        '<span class="exrow-status">' + statusBadge(e.status) + (escd ? badge(escd.ackAt ? 'CFO ACKNOWLEDGED' : 'SENT TO CFO', escd.ackAt ? 'ok' : 'ESCALATED') : '') + '</span></div>' +
+      '<div class="ex-msg">' + esc(e.message) + '</div>' +
+      (canSend || portal ? '<div class="btn-row">' +
+        (canSend ? '<button type="button" class="btn btn-ghost btn-sm" data-action="send-exception" data-id="' + esc(e.id) + '">Send to CFO</button>' : '') +
+        (portal ? '<button type="button" class="btn btn-sm" data-action="open-portal" data-from="shortfall">Request term-change swap on SIM-BANK platform</button>' : '') +
+        '</div>' : '') +
       '</div>';
   }
   function exceptionsView(a) {
@@ -513,13 +560,18 @@
     return '<h1>Audit log</h1><p class="lede">Append-only, SHA-256 hash-chained. Each entry stores the hash of the previous one.</p>' +
       '<div class="card"><div class="card-head"><h2>Entries (' + log.length + ')</h2><div class="btn-row" style="margin:0">' +
         '<button type="button" class="btn" data-action="verify-chain">Verify chain</button>' +
-        '<button type="button" class="btn btn-ghost" data-action="tamper-demo">Tamper demo (not saved)</button></div></div>' + res +
-        '<div class="table-wrap"><table><tr><th>#</th><th>Timestamp</th><th>Role</th><th>Actor</th><th>Action</th><th>Details</th><th>Hash</th><th>Prev hash</th></tr>' +
+        '<button type="button" class="btn btn-ghost btn-danger" data-action="tamper-demo">Tamper demo (not saved)</button></div></div>' + res +
+        '<ol class="timeline">' +
         log.slice().reverse().map(function (r) {
-          return '<tr><td>' + r.seq + '</td><td class="small">' + (r.details && r.details.asOfDay != null ? esc(D.decisionStamp(r.details.asOfDay, r.timestamp)) : stamp(r.timestamp) + ' <span class="muted">(synthetic)</span>') + '</td><td>' + esc(r.role) + '</td><td class="mono">' + esc(r.actor) + '</td>' +
-            '<td><b>' + esc(r.action) + '</b></td><td class="mono" style="max-width:360px;word-break:break-word">' + esc(JSON.stringify(r.details)) + '</td>' +
-            '<td class="mono" title="' + esc(r.hash) + '">' + esc(r.hash.slice(0, 12)) + '…</td><td class="mono" title="' + esc(r.prevHash) + '">' + esc(r.prevHash.slice(0, 12)) + '…</td></tr>';
-        }).join('') + '</table></div>' +
+          return '<li class="tl-item"><div class="tl-seq" title="#">#' + r.seq + '</div><div class="tl-body">' +
+            '<div class="tl-head"><b class="tl-action">' + esc(r.action) + '</b>' +
+              '<span class="tl-time"><span class="tl-k">Timestamp</span> ' + (r.details && r.details.asOfDay != null ? esc(D.decisionStamp(r.details.asOfDay, r.timestamp)) : stamp(r.timestamp) + ' <span class="muted">(synthetic)</span>') + '</span></div>' +
+            '<div class="tl-who"><span class="tl-k">Role</span> ' + esc(r.role) + '<span class="tl-k">Actor</span> <span class="mono">' + esc(r.actor) + '</span></div>' +
+            '<div class="tl-details"><span class="tl-k">Details</span><code class="mono">' + esc(JSON.stringify(r.details)) + '</code></div>' +
+            '<div class="tl-hash"><span class="tl-k">Hash</span> <span class="mono" title="' + esc(r.hash) + '">' + esc(r.hash.slice(0, 12)) + '…</span>' +
+              '<span class="tl-k">Prev hash</span> <span class="mono" title="' + esc(r.prevHash) + '">' + esc(r.prevHash.slice(0, 12)) + '…</span></div>' +
+            '</div></li>';
+        }).join('') + '</ol>' +
         '<div class="note">Known limit: deleting the newest entry cannot be detected without an external anchor (see docs/build-log.md).</div></div>';
   }
 
@@ -768,7 +820,7 @@
       var c = (d.consents || {})[bank], st = OA.consentStatus(c, dayNow), f = (d.feeds || {})[bank];
       var actions = st === 'CONNECTED'
         ? '<button type="button" class="btn btn-sm" data-action="refresh-feed" data-bank="' + bank + '">Refresh feed</button> ' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-action="revoke-bank" data-bank="' + bank + '">Revoke</button>'
+          '<button type="button" class="btn btn-ghost btn-sm btn-danger" data-action="revoke-bank" data-bank="' + bank + '">Revoke</button>'
         : '<button type="button" class="btn btn-sm" data-action="connect-bank" data-bank="' + bank + '">Connect</button>';
       return '<tr><td><b>' + esc(bank) + '</b></td><td>' + statusBadge(st) + '</td><td class="mono">' + esc(c ? c.consentId : '–') + '</td>' +
         '<td class="small">' + (c ? esc(c.scopes.length + ' read-only scopes') : '–') + '</td>' +
@@ -788,7 +840,7 @@
     return html;
   }
   function consentCard(c) {
-    return '<div class="card consent"><div class="card-head"><h2>Consent request – ' + esc(c.bank) + '</h2>' + badge('READ-ONLY', 'info') + '</div>' +
+    return '<div class="modal-backdrop" aria-hidden="true"></div><div class="card consent" role="dialog" aria-modal="true" aria-label="Consent request"><div class="card-head"><h2>Consent request – ' + esc(c.bank) + '</h2>' + badge('READ-ONLY', 'info') + '</div>' +
       '<p>FXShield asks ' + esc(c.bank) + ' for access to ' + esc(c.entity) + '\'s data. You approve inside the bank\'s own app (simulated); ' +
       'FXShield only receives the consent id and never sees your bank sign-in details.</p>' +
       '<ul class="scopes">' + OA.SCOPES.map(function (x) { return '<li>' + esc(x.label) + '</li>'; }).join('') + '</ul>' +
@@ -863,7 +915,7 @@
         '<span class="muted small">Request: term-change swap ' + usd(p.usd) + ', ' + day(p.nearDay) + ' → ' + day(p.farDay) + ' for ' + esc(p.obligationId) + '</span></div>'
         : '<p class="muted small">Nothing to request: the bank platform is opened only for an open maturity mismatch (term-change swap).</p>') +
       '<div class="note">Main path: the bank platform sends the confirmation straight back to FXShield (stands in for the bank\'s API). Fallback: in the bank platform click ' +
-      '"Download confirmation (.json)"; the Treasury accountant imports that file on screen 2 Import &amp; mapping → Forward confirmations. Both routes run the same checks.</div>' +
+      '"Download confirmation (.json)"; the Treasury accountant imports that file on the Import &amp; mapping screen → Forward confirmations. Both routes run the same checks.</div>' +
       (confirmResult ? '<div class="' + (confirmResult.ok ? 'result-ok' : 'result-bad') + '" style="margin-top:10px">' + esc(confirmResult.text) + '</div>' : '') +
       (swaps.length ? '<h3>Recorded confirmations</h3><div class="table-wrap"><table><tr><th>ID</th><th>Product</th><th>Bank</th><th>Dealer ref</th><th class="r">USD</th><th>Dates</th><th>Rates</th><th>Signatory</th></tr>' +
         swaps.map(function (c) {
@@ -881,12 +933,12 @@
       return '<div class="card portal-note blocked"><b>Pop-up blocked.</b> The browser did not open the SIM-BANK platform window (' + esc(what) + '). ' +
         'Allow pop-ups for this page and click again, or open it with this link: <a href="' + esc(portalNotice.url) + '" target="_blank">Open SIM-BANK platform (' + esc(portalNotice.url) + ')</a>. ' +
         'A window opened from the link cannot send the confirmation back automatically: in the bank platform click "Download confirmation (.json)", then ' +
-        (state.role === 'CFO' ? 'the Treasury accountant imports the file' : 'import the file') + ' on screen 2 Import &amp; mapping → Forward confirmations (Choose file…). ' +
+        (state.role === 'CFO' ? 'the Treasury accountant imports the file' : 'import the file') + ' on the Import &amp; mapping screen → Forward confirmations (Choose file…). ' +
         'It runs the same validation as a confirmation sent back by the platform.' + dismiss + '</div>';
     }
     return '<div class="card portal-note">SIM-BANK platform opened in a separate window: ' + esc(what) + '. When you confirm the deal there, the confirmation comes back here and is validated. ' +
-      'If nothing arrives (some browsers block messages between file:// pages), click "Download confirmation (.json)" in the bank window and import the file on screen 2 ' +
-      'Import &amp; mapping → Forward confirmations.' + dismiss + '</div>';
+      'If nothing arrives (some browsers block messages between file:// pages), click "Download confirmation (.json)" in the bank window and import the file on the ' +
+      'Import &amp; mapping screen → Forward confirmations.' + dismiss + '</div>';
   }
   function openPortal(from) {
     var s = slice(), p = OA.handoffPayload(s.data, { choice: s.choice });
@@ -976,8 +1028,8 @@
     if (r.detail) btns.push('<button type="button" class="btn btn-ghost btn-sm" data-action="chat-more" data-i="' + i + '">' + (m.more ? 'Less detail' : 'More detail') + '</button>');
     if (sc) {
       btns.push(canSee(sc.id)
-        ? '<button type="button" class="btn btn-ghost btn-sm" data-action="chat-go" data-screen="' + sc.id + '">Go to screen ' + sc.n + ' ' + esc(sc.label) + '</button>'
-        : '<span class="muted small">Details are on screen ' + sc.n + ' ' + esc(sc.label) + ' (Treasury accountant).</span>');
+        ? '<button type="button" class="btn btn-ghost btn-sm" data-action="chat-go" data-screen="' + sc.id + '">Go to ' + esc(sc.label) + '</button>'
+        : '<span class="muted small">Details are on the ' + esc(sc.label) + ' screen (Treasury accountant).</span>');
     }
     btns.push('<button type="button" class="btn btn-ghost btn-sm" data-action="chat-how" data-i="' + i + '">' + (m.how ? 'Hide' : 'Show') + ' how I understood this</button>');
     var how = m.how ? '<div class="chat-how small">Intent: ' + esc(r.intent) + ' · score ' + esc(r.score) + ' · question type: ' + esc(r.qtype) +
@@ -989,6 +1041,7 @@
       ' · top intents: ' + esc(r.ranked.map(function (x) { return x.intent + ' ' + x.score; }).join(', ')) + '</div>' : '';
     return '<div class="chat-q">' + esc(m.q) + '</div>' +
       '<div class="chat-a' + (r.intent === 'guardrail' ? ' guard' : '') + '">' + esc(r.text) +
+      (r.sources && r.sources.length ? '<div class="chat-src">' + r.sources.map(function (x) { return '<span class="src-chip">' + esc(x) + '</span>'; }).join('') + '</div>' : '') +
       (m.more && r.detail ? '<div class="chat-detail small">' + esc(r.detail).replace(/\n/g, '<br>') + '</div>' : '') +
       '<div class="btn-row">' + btns.join('') + '</div>' + how + '</div>';
   }
@@ -1028,6 +1081,7 @@
 
   // ---------------------------------------------------------------- events
   function act(action, el) {
+    if (action === 'role-seg') { setRole(el.getAttribute('data-role')); return; } // sidebar segmented control = same path as #sel-role
     var s = slice(), a, chatRedraw = 0; // 1 = rebuild the drawer, 2 = rebuild and scroll to the new message
     switch (action) {
       case 'nav':
@@ -1182,6 +1236,7 @@
     if (chatRedraw) renderChat(chatRedraw === 2);
   }
 
+  function setRole(v) { if (!ACCESS[v]) return; state.role = v; verifyResult = null; save(); render(); renderChat(); } // Go links depend on the role
   document.addEventListener('click', function (ev) {
     var el = ev.target.closest ? ev.target.closest('[data-action]') : null;
     if (el && !el.disabled) act(el.getAttribute('data-action'), el);
@@ -1205,7 +1260,7 @@
       stage.fields[col] = t.value || null; stage.manual[col] = true;
       stage.approved = false; stage.savedAt = null; stage.validation = null; render();
     }
-    else if (t.id === 'sel-role') { if (!ACCESS[t.value]) return; state.role = t.value; verifyResult = null; save(); render(); renderChat(); } // Go links depend on the role
+    else if (t.id === 'sel-role') setRole(t.value);
     else if (t.id === 'sel-feed-scenario') { feedState().feedScenario = t.value; save(); render(); }
     else if (t.getAttribute && t.getAttribute('data-calc')) {
       slice().calc[t.getAttribute('data-calc')] = t.value; save();

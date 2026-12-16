@@ -5,38 +5,40 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SIM-BANK Global Markets – simulated dealing platform</title>
   <style>
-    /* Deliberately a different "company" from FXShield: serif type, green and gold, square corners. */
+    /* Deliberately a different "company" from FXShield: serif type, navy and gold, square corners. */
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif; background: #f3f1ea; color: #1d2a24; font-size: 15px; }
+    body { margin: 0; font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif; background: #ffffff; color: #13233a; font-size: 15px; line-height: 1.5; }
     .sim-banner { background: #b3001b; color: #fff; text-align: center; padding: 10px 12px; font-family: Arial, Helvetica, sans-serif;
-      font-weight: 800; letter-spacing: .6px; text-transform: uppercase; font-size: 14px; }
-    .sim-banner small { display: block; font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 12px; opacity: .9; margin-top: 2px; }
-    header { background: #0d3b2e; color: #f3e6b8; padding: 16px 28px; display: flex; align-items: center; gap: 14px; border-bottom: 4px solid #c9a227; }
+      font-weight: 800; letter-spacing: .6px; text-transform: uppercase; font-size: 14px; line-height: 1.35; }
+    .sim-banner small { display: block; font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 12px; opacity: .9; margin-top: 3px; }
+    header { background: #0B2545; color: #f3e6b8; padding: 18px 32px; display: flex; align-items: center; gap: 16px; border-bottom: 4px solid #c9a227; }
     .crest { width: 42px; height: 42px; border: 2px solid #c9a227; display: grid; place-items: center; font-weight: 700; color: #c9a227; font-size: 18px; }
-    header h1 { margin: 0; font-size: 20px; font-weight: 400; letter-spacing: 1px; }
-    header .sub { font-size: 12px; opacity: .8; font-style: italic; }
-    main { max-width: 860px; margin: 24px auto; padding: 0 16px; }
-    .panel { background: #fff; border: 1px solid #d8d2bd; padding: 20px 24px; margin-bottom: 18px; }
-    .panel h2 { margin: 0 0 12px; font-size: 18px; font-weight: 400; color: #0d3b2e; border-bottom: 1px solid #e6dfc8; padding-bottom: 8px; }
-    dl { display: grid; grid-template-columns: 200px 1fr; gap: 6px 12px; margin: 0; }
-    dt { color: #5d6b63; } dd { margin: 0; font-weight: 700; }
-    button { font-family: inherit; font-size: 15px; padding: 9px 18px; border: 0; background: #0d3b2e; color: #f3e6b8; cursor: pointer; }
-    button.gold { background: #c9a227; color: #0d3b2e; font-weight: 700; }
-    button.plain { background: #fff; color: #0d3b2e; border: 1px solid #0d3b2e; }
+    header h1 { margin: 0; font-size: 21px; line-height: 1.25; font-weight: 400; letter-spacing: 1px; }
+    header .sub { font-size: 12.5px; opacity: .8; font-style: italic; margin-top: 2px; }
+    main { max-width: 880px; margin: 28px auto; padding: 0 20px; }
+    .panel { background: #fff; border: 1px solid #dde2ea; padding: 22px 28px 24px; margin-bottom: 20px; }
+    .panel p { margin: 0 0 10px; }
+    .panel h2 { margin: 0 0 12px; font-size: 18px; font-weight: 400; color: #0B2545; border-bottom: 1px solid #e6e9ef; padding-bottom: 10px; line-height: 1.3; }
+    dl { display: grid; grid-template-columns: 200px 1fr; gap: 8px 16px; margin: 0; }
+    dt { color: #5b6577; } dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; }
+    button { font-family: inherit; font-size: 15px; line-height: 1.3; padding: 9px 18px; border: 0; background: #0B2545; color: #fff; cursor: pointer; }
+    button.gold { background: #c9a227; color: #0B2545; font-weight: 700; }
+    button.plain { background: #fff; color: #0B2545; border: 1px solid #0B2545; }
     button[disabled] { opacity: .4; cursor: not-allowed; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
-    label.f { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #5d6b63; }
-    label.f input { font-family: inherit; font-size: 16px; padding: 7px 9px; border: 1px solid #b9b29a; width: 170px; }
-    .hint { font-size: 12px; color: #5d6b63; font-style: italic; }
-    .quote { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px; }
-    .leg { border: 1px solid #e6dfc8; background: #faf8f1; padding: 12px 14px; }
-    .leg .k { font-size: 12px; color: #5d6b63; text-transform: uppercase; letter-spacing: .5px; }
-    .leg .v { font-size: 22px; color: #0d3b2e; margin-top: 4px; }
+    button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid #c9a227; outline-offset: 2px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; align-items: center; }
+    label.f { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #5b6577; }
+    label.f input { font-family: inherit; font-size: 16px; padding: 7px 9px; border: 1px solid #b8c0cc; width: 170px; font-variant-numeric: tabular-nums; }
+    .hint { font-size: 12.5px; color: #5b6577; font-style: italic; line-height: 1.45; }
+    .quote { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 18px; }
+    .leg { border: 1px solid #e6e9ef; background: #f6f8fb; padding: 14px 16px; }
+    .leg .k { font-size: 12px; color: #5b6577; text-transform: uppercase; letter-spacing: .5px; }
+    .leg .v { font-size: 22px; color: #0B2545; margin-top: 4px; font-variant-numeric: tabular-nums; }
     .err { color: #b3001b; font-size: 13px; margin-top: 8px; }
     .ok { color: #1d6b3a; font-weight: 700; }
-    textarea { width: 100%; font-family: Consolas, "Courier New", monospace; font-size: 12px; border: 1px solid #b9b29a; padding: 8px; background: #faf8f1; }
-    .status { margin-top: 10px; padding: 10px 12px; background: #faf8f1; border-left: 4px solid #c9a227; font-size: 14px; }
-    footer { text-align: center; font-size: 12px; color: #5d6b63; padding: 20px; }
+    textarea { width: 100%; font-family: Consolas, "Courier New", monospace; font-size: 12px; border: 1px solid #b8c0cc; padding: 8px; background: #f6f8fb; }
+    .status { margin-top: 12px; padding: 11px 14px; line-height: 1.45; background: #f6f8fb; border-left: 4px solid #c9a227; font-size: 14px; }
+    footer { text-align: center; font-size: 12px; color: #5b6577; padding: 8px 20px 28px; }
   </style>
 </head>
 <body>
@@ -138,7 +140,7 @@
         sendStatus = 'The browser blocked sending to FXShield (' + e.message + '). ' + FALLBACK;
       }
     }
-    var FALLBACK = 'Click "Download confirmation (.json)"; in FXShield the Treasury accountant imports the file on screen 2 Import & mapping → Forward confirmations (Choose file…).';
+    var FALLBACK = 'Click "Download confirmation (.json)"; in FXShield the Treasury accountant imports the file on the Import & mapping screen → Forward confirmations (Choose file…).';
     function downloadJson() {
       var blob = new Blob([JSON.stringify(conf, null, 2)], { type: 'application/json' });
       var url = URL.createObjectURL(blob);

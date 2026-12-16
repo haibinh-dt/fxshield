@@ -484,3 +484,83 @@ answer … 3. Update README and docs/report-facts.md if any value or step change
 - Result: 145 passed, 0 failed, 145 total. Held-out (official set) unchanged at 13/19 = 68.4%.
 
 **What I changed:** ____
+
+## 2026-12-16 – Visual design pass (style only)
+
+**Prompt (short quote):** "FXShield is complete … Your task is ONLY to improve the visual design … institutional FinTech
+… Brand red is used sparingly … Do NOT change any displayed value, label, description or business text."
+
+**What was produced:**
+- `css/style.css` restyled using CSS variables (brand, neutrals, semantic status, chart, spacing, radii, shadows, focus).
+  All existing selectors kept. Brand red #ED1C24 only on primary buttons, the active nav item and the brand mark.
+  Status colours: HIGH/negative deep red, MEDIUM/pending amber, LOW grey, RESOLVED/MATCHED green. OPEN is a neutral outline badge.
+- Synthetic-data banner restyled as a calm grey-blue information bar with an inline-SVG info icon. Same text, on every screen.
+- Ladder: continuous baseline, faint gridlines. USD balance slate, opening light slate, shortfall deep red.
+  Waterfall: gridlines, row dividers, slate total bars.
+- `js/ui.js` (presentational only, 4 tokens): the legend swatches use `var(--chart-pos)` / `var(--chart-short)` instead of
+  `var(--accent)` / `#000`, so legend and bars stay the same colour. `btn-danger` was added to the Revoke and Tamper demo buttons.
+  No ids, data attributes, text or logic changed.
+- `bank-portal.html`: `<style>` block only (spacing, line height, tabular figures, focus outline). Own palette and red banner kept.
+- Result: 145 passed, 0 failed, 145 total (before: 145/145).
+
+**What I changed:** ____
+
+## 2026-12-16 – Sidebar labels without numbers
+
+**Prompt (short quote):** "Drop the numbers from the tab labels and keep them only in the docs."
+
+**What was produced:**
+- `js/ui.js` `renderNav()`: the `<span class="num">N</span>` before each label was removed. The label text, order,
+  `data-action="nav"` / `data-screen` and the active class are unchanged. `SCREENS[].n` is kept (the chat still uses it).
+- `css/style.css`: the unused `.sidenav .num` rules were removed.
+- Docs (README, CLAUDE.md, report-facts) keep the screen numbers.
+- Result: 145 passed, 0 failed, 145 total (before: 145/145).
+
+**What I changed:** Removed screen numbers from the sidebar labels, since the CFO sees only some screens and the gaps in numbering looked like an error. The AI then pointed out that chat answers and bank-platform notices still said "screen N", which no longer matched anything visible, so I had those changed to screen names too.
+
+## 2026-12-16 – No screen numbers in the app text
+
+**Prompt (short quote):** "yes, drop screen numbers there too"
+
+**What was produced:**
+- Tests first: R08, R11 and R13 now assert no "screen <digit>" in the pop-up notice, the bank fallback advice and the
+  chat drawer, and that the go link reads "Go to Dashboard". They failed as expected: 142 passed, 3 failed, 145 total.
+- `js/ui.js`: the chat go link reads "Go to <screen name>". The CFO note reads "Details are on the <screen name> screen
+  (Treasury accountant)". The three bank-platform notices say "on the Import & mapping screen".
+- `js/chat.js`: "on screen 3" → "on the Exposure & hedge policy screen" (2 answers);
+  "the audit log is on screen 7" → "see the Audit log screen".
+- `bank-portal.html`: the fallback advice says "on the Import & mapping screen".
+- README demo steps 17 and 19 now quote the new wording. Build-log and report-facts bug history left as written.
+- Result: 145 passed, 0 failed, 145 total. Held-out chatbot score unchanged at 13/19.
+
+**What I changed:** ____
+
+## 2026-12-16 – UI v2: layout restructure (frontend-design skill)
+
+**Prompt (short quote):** "UI v2 – the previous pass only changed colours. This time restructure the layout … for THIS
+phase only you may take screenshots with headless Edge … STOP with the list of screenshots."
+
+**What was produced:**
+- Screenshots: headless Edge with a throwaway profile, using a temporary `js/zz-shot.js` hash harness that drove the real
+  controls (select change events and data-action clicks). The harness and its script tag were removed before finishing.
+  Final shots: `docs/ui/01…13-*.png` (1440×900).
+- `index.html`: app shell.
+  - Fixed charcoal sidebar (shield SVG wordmark, nav, role segmented control at the bottom).
+  - White 56px top bar (dataset, As-of pill, Reset demo) and a 28px info strip for the banner.
+  - Every existing id is kept. New: `role-seg-ACCOUNTANT`, `role-seg-CFO`.
+- `js/ui.js` (templates and presentation only):
+  - Nav icons (inline SVG).
+  - KPI 4 + 3 grid; cover progress bar; HIGH/MEDIUM count pills; outcome status pill (engine status values).
+  - CFO approvals first on the CFO dashboard, with a red left edge.
+  - Compact top-exception rows.
+  - Ladder with one shared dashed zero line: value labels sit next to their bar, and a zero bar reads "0" on the line.
+  - Vertical waterfall with connectors and values above the bars.
+  - Audit log as a timeline (same fields).
+  - Consent as a centred 520px modal with backdrop.
+  - Chat source ids as chips.
+  - `setRole()` moved out of the change handler unchanged; the segmented buttons call it (`data-action="role-seg"`).
+- `css/style.css`: rewritten for the v2 system. Responsive at 1180px and 900px.
+- `bank-portal.html`: `<style>` only. Navy #0B2545 header, white body; serif and gold kept; red SIMULATED banner unchanged.
+- Result: 145 passed, 0 failed, 145 total (before: 145/145).
+
+**What I changed:** ____

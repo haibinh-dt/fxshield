@@ -369,7 +369,7 @@
     var mm = causes.filter(function (x) { return x.type === 'MATURITY_MISMATCH'; })[0];
     causes.forEach(function (x) { detail.push(x.type + ' (' + x.status + ', ' + x.severity + '): ' + x.message); src = src.concat(x.sourceIds || []); });
     var moved = a.options && a.options.day === e.day && a.options.newReceiptDay != null ? 'The delayed receipt is now expected on Day ' + a.options.newReceiptDay + '.' : null;
-    detail.push('The maturity options are on screen 3.');
+    detail.push('The maturity options are on the Exposure & hedge policy screen.');
     if (n.qtype === 'why' && mm) {
       return { lead: 'The Day ' + e.day + ' gap comes from MATURITY_MISMATCH (' + mm.status + '): ' + mm.message,
         more: [balance].concat(moved ? [moved] : []), detail: detail, sources: uniq(src), linkScreen: 'dashboard', yes: true };
@@ -627,7 +627,7 @@
           return c.ref + ' posted ' + vndM(c.postedVnd) + ' vs expected ' + vndM(c.expectedVnd); }).join('; ') + ')' : '') + '.',
           sources: posted.map(function (c) { return c.postingId; }) };
       case 'audit chain':
-        if (!st.audit) return { live: 'Now: the audit log is on screen 7.', sources: [] };
+        if (!st.audit) return { live: 'Now: see the Audit log screen.', sources: [] };
         var v = Eng().auditVerify(st.audit);
         return { live: 'Now: ' + st.audit.length + ' entries, chain ' + (v.ok ? 'intact' : 'broken at entry ' + v.brokenAt) + '.', sources: [] };
       case 'field mapping':
@@ -660,7 +660,7 @@
     glossary: 'a glossary term', simulated: 'what is simulated', concept: 'a concept or screen' };
 
   var GUARD_TEXT = 'FXShield gives no advice on whether or how much to hedge, which bank to use, which path to take or where USD/VND is going. ' +
-    'Use the policy calculator on screen 3: it applies the company\'s own approved loss limit. Decisions are made by the CFO.';
+    'Use the policy calculator on the Exposure & hedge policy screen: it applies the company\'s own approved loss limit. Decisions are made by the CFO.';
   var UNKNOWN_TEXT = 'I can only answer questions about this company\'s FXShield data. Try one of the suggested questions.';
 
   // answer(question, state, context?, opts?): context = the previous answer's .context (one turn); opts.forceIntent = a "Did you mean" pick.
