@@ -80,16 +80,38 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
 - **Fix:** The brackets are shown only when a receiving bank is present.
 - **Regression test:** R15 (second part).
 
-### BUG-007 – REF0 + imported Day-45 change + Path B reconciles with residual +1.0m (2026-12-16) – NOT FIXED
+### BUG-007 – REF0 + imported Day-45 change + Path B reconciles with residual +1.0m (2026-12-16)
 - **Symptom:** Start on "Reference case – no delay" (REF0), import the ERP sample (which records the Day-45 change),
   choose Path B and connect both banks. Settlement shows FEE-D60 "Account service charge" MISSING, an unmatched
   posting API-SIMB-20260914-0005, bank-recorded VND 2,550.4m and residual +1.0m instead of 2,549.4m / 0.0.
-- **How found:** Prompt 6 demo walk-through.
-- **Root cause:** The synthetic Path-B feed and statement are written for the REF-DELAY dataset's expected charges.
-  REF0 with an imported change has a different set of expected charges, so the postings do not line up.
-- **Fix:** None (Prompt 6 is "no new features"; changing the synthetic data would change the reference postings).
-  The demo guide in README.md stays on REF-DELAY (its ERP import gives "Unchanged INV-001"), then REF-POSTING.
-- **Regression test:** none (recorded under Known limitations).
+- **How found:** Prompt 6 demo walk-through (stub DOM).
+- **Root cause:** The Path A/B bank data (camt.053 sample and Open API feed, both built from `STATEMENT_SETS`) was
+  fixed data written for REF-DELAY, whose expected charge is FEE-D75 at SIM-BANK-B. REF0 expects its own charge
+  FEE-D60 at SIM-BANK-A. The banks posted a charge the dataset did not expect and missed the one it did.
+- **Fix (Phase 6 review):** New `FXData.statementSet(d, key)` / `statementXml(d, key)` build the Path A/B bank data
+  for the active dataset. Charge entries follow `d.charges`: unexpected ones are dropped, missing ones are added to that
+  bank's VND statement with the next bank reference (FEE-D60 → SIMA-20260830-0006), and the closing balance is recomputed.
+  The feed (`mockApiResponse`) and the "Load sample" statement on screen 2 both use it.
+  - REF0 + change + Path B now gives 2,549.4m, residual 0.0, with balances SIMA-VND 6,541.4m and SIMB-VND 3,008.0m.
+  - REF-DELAY's bank data is byte-identical to before.
+- **Regression test:** R16. It covers Path B via the feeds, Path B via the statement, and Path A via the feeds, and
+  checks that the REF-DELAY A/B statements are unchanged.
+
+### BUG-008 – A follow-up after a concept answer repeated the concept (2026-12-16)
+- **Symptom:** "explain maturity ladder" then "and on day 75?" returned the maturity-ladder explanation again, not the
+  Day-75 balance.
+- **How found:** Prompt 6 demo walk-through (stub DOM).
+- **Root cause:** A follow-up always reused the previous intent. After a concept answer, that intent is "concept", which
+  ignores days, banks and records.
+- **Fix:** If the previous answer was a concept and the follow-up names a day, bank or record, it switches to the
+  concept's related data intent:
+  - maturity ladder → gap
+  - cover → exposure
+  - confirmation → options
+  - open banking consent → consent
+
+  A follow-up without such an entity ("why?"), or after a concept with no related data intent, stays on the concept.
+- **Regression test:** CH24.
 
 ## Chatbot held-out set 1 (retired, record only)
 
@@ -211,6 +233,7 @@ import on screen 2. The download-and-import fallback is covered by tests R08 and
   path, and the audit log records channel "file".
 - **Consent expiry is not reachable in the demo (Prompt 4).** Consents expire 90 days after the as-of day (Day 135).
   The synthetic calendar stops at Day 76, so EXPIRED is covered by test OA02 only.
-- **The synthetic Path-B bank data matches REF-DELAY only (Prompt 6, BUG-007).** Reconciling Path B on REF0 after
-  importing the Day-45 change gives a +1.0m residual because the feed/statement carry REF-DELAY's charges. Use the
-  REF-DELAY dataset for the change, decision and reconciliation steps.
+- **Chat follow-ups only carry one turn (Phase 6 review).** "Ask FXShield" keeps only the previous answer's intent and
+  entities. A short follow-up ("and on day 75?", "why?") is read against that one answer, and nothing older is used. A
+  follow-up after a concept answer switches to a data intent only for maturity ladder, cover, confirmation and open
+  banking consent. Longer conversations need the full question again.

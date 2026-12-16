@@ -1048,7 +1048,7 @@
               'The Day-60 maturity mismatch is still open: the CFO chooses Path A or Path B on the Dashboard, and the sample statement then follows that path.' };
             break;
           }
-          handleImportText('camt', D.samples.camt053[key], 'sample-camt053-' + key.toLowerCase() + '.xml');
+          handleImportText('camt', D.statementXml(s.data, key), 'sample-camt053-' + key.toLowerCase() + '.xml');
         } else {
           handleImportText(srcK.kind, D.samples[srcK.sample], srcK.sampleName);
         }

@@ -65,7 +65,7 @@ What the output shows:
 - One line per test, `PASS` or `FAIL` with its id, under section headings: Data, Exposure, Ladder, Exceptions, Policy cover, Settlement, Import & mapping, Open API, UI (stub DOM), Chatbot and so on. The tests use the hand-calculated reference case (Path A VND 2,548.0m, Path B VND 2,549.4m, REF-POSTING residual −0.5m, policy 50.0% / 60.0% INFEASIBLE / 52.3%).
 - **Chatbot held-out evaluation – tests/chat-heldout.js (report only, never fails the suite).** This shows accuracy per intent on 19 questions that are not in the chatbot's examples, the overall score (currently 13/19 = 68.4%), and every miss with its score.
 - **Totals by group:** engine reference, policy & options, validation & import, mapping, open banking & confirmations, chatbot, UI smoke, audit.
-- The last line, currently `143 passed, 0 failed, 143 total`. The process exits with code 1 if any test fails.
+- The last line, currently `145 passed, 0 failed, 145 total`. The process exits with code 1 if any test fails.
 
 The UI tests (ids R..) load `ui.js` against a stub page object in Node. They do not open a browser.
 
@@ -93,8 +93,8 @@ Before you start, click **Reset demo**. Dataset is **REF-DELAY**, role is **Trea
 | 14 Reconcile | Treasury accountant | 4 Bank connections | **Approve**; SIM-BANK-B **Connect**; **Approve** | Both CONNECTED, "Through Day 75 · 8 transactions" / "5 transactions". Balances: SIMA-VND VND 6,542.4m, SIMB-VND VND 3,007.0m, total USD 0. INV-001-S1 and S2 USD 50,000 MATCHED. Top bar "As of Day 76" | "The Open Banking feed brings in what actually happened at both banks up to Day 76." |
 | 15 Reconcile | Treasury accountant | 5 Settlement & variance | **5 Settlement & variance** | "chosen by CFO: Day 45 · 15 Aug 2026 · hh:mm local". 5 postings MATCHED (FWD-001 1,542.0m; swap near -253.0m, far 253.4m; CONV-D75 1,008.0m; FEE-D75 -1.0m). Bridge: Budget 2,560.0 · Market -32.5 · Forward +24.0 · Swap +0.9 · Bank spread -2.0 · Fees -1.0 · Explained 2,549.4 · Residual 0.0 · Bank-recorded VND 2,549.4m | "Every million of the VND 10.6m gap to budget is explained; residual zero." |
 | 16 Posting check | Treasury accountant | 5 Settlement & variance | Dataset → **REF-POSTING** | Path A. CONV-D75 expected VND 1,260.0m, posted 1,259.5m, DIFFERENCE -0.5. Bridge: Market -32.5 · Forward +24.0 · Swap 0.0 · Spread -2.5 · Fees -1.0 · Explained 2,548.0 · Residual -0.5 · Bank-recorded 2,547.5m. MEDIUM POSTING_DIFFERENCE and MEDIUM FEE_REVIEW ("FX conversion fee", Circular 02/2021 Art. 8 – flagged for review, no ruling) | "When the bank posts something that the rates do not explain, FXShield shows the exact half-million and asks a person to query it." |
-| 17 Chatbot – concept | Treasury accountant | Ask FXShield drawer | Dataset → **REF-DELAY**; **Ask FXShield**; type `what is a term-change swap` → **Send** | "A swap is two linked FX deals: buy USD on a near date and sell it back on a far date, both at rates fixed today. A term-change swap moves an existing USD position to a new date (Path B), …" + "Go to screen 3" | "An offline assistant explains the concepts – no LLM, no internet." |
-| 18 Chatbot – follow-up | Treasury accountant | Ask FXShield drawer | `what is our usd balance on day 60` → **Send**, then `and on day 75?` → **Send** | "No USD gap on Day 60: projected USD balance across banks USD 0 (inflows USD 60,000, outflows USD 60,000)." then "No USD gap on Day 75: projected USD balance across banks USD 40,000 (inflows USD 50,000, outflows USD 10,000)." | "It keeps one turn of context and answers with this company's own numbers from the engine." |
+| 17 Chatbot – concept | Treasury accountant | Ask FXShield drawer | Dataset → **REF-DELAY**; **Ask FXShield**; type `explain maturity ladder` → **Send** | "The maturity ladder shows the projected USD balance across banks on each day with scheduled flows. Each step adds receipts and deducts forward deliveries, so a negative step is a USD shortfall. Now: Day 60 USD 0; Day 75 USD 40,000 (lowest USD 0 on Day 60)." + "Go to screen 1" | "An offline assistant explains the concepts with this company's own numbers – no LLM, no internet." |
+| 18 Chatbot – follow-up | Treasury accountant | Ask FXShield drawer | `and on day 75?` → **Send** | "No USD gap on Day 75: projected USD balance across banks USD 40,000 (inflows USD 50,000, outflows USD 10,000)." | "A short follow-up keeps one turn of context and switches from the concept to the data." |
 | 19 Chatbot – refused | Treasury accountant | Ask FXShield drawer | `is it a good time to buy a forward` → **Send** | "FXShield gives no advice on whether or how much to hedge, which bank to use, which path to take or where USD/VND is going. Use the policy calculator on screen 3 … Decisions are made by the CFO." Audit log: CHAT_GUARDRAIL (category hedge) | "And it refuses advice by design – it points back to the company's own policy." |
 
 Optional closing click: **7 Audit log** → **Verify chain**. You should see "Saved log: chain intact – N entries verified (SHA-256)".
@@ -185,9 +185,10 @@ FXShield never executes trades, makes payments, holds custody or gives hedge adv
   path, and the audit log records channel "file".
 - **Consent expiry is not reachable in the demo (Prompt 4).** Consents expire 90 days after the as-of day (Day 135).
   The synthetic calendar stops at Day 76, so EXPIRED is covered by test OA02 only.
-- **The synthetic Path-B bank data matches REF-DELAY only (Prompt 6, BUG-007).** Reconciling Path B on REF0 after
-  importing the Day-45 change gives a +1.0m residual because the feed/statement carry REF-DELAY's charges. Use the
-  REF-DELAY dataset for the change, decision and reconciliation steps.
+- **Chat follow-ups only carry one turn (Phase 6 review).** "Ask FXShield" keeps only the previous answer's intent and
+  entities. A short follow-up ("and on day 75?", "why?") is read against that one answer, and nothing older is used. A
+  follow-up after a concept answer switches to a data intent only for maturity ladder, cover, confirmation and open
+  banking consent. Longer conversations need the full question again.
 
 ### If pop-ups are blocked
 

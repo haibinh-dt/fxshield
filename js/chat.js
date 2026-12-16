@@ -305,6 +305,15 @@
     var t = n.text.trim(), wc = t ? t.split(' ').length : 0;
     return wc <= 6 && (FOLLOW_RE.test(t) || BARE_WHY_RE.test(t));
   }
+  // A follow-up that names a day, bank or record after a concept answer asks for data, not the definition again:
+  // switch to the concept's related data intent ("explain maturity ladder" -> "and on day 75?" -> gap).
+  var CONCEPT_DATA_INTENT = { 'maturity ladder': 'gap', 'cover': 'exposure', 'confirmation': 'options', 'open banking consent': 'consent' };
+  function conceptFollowIntent(n, ctx) {
+    if (!ctx || ctx.intent !== 'concept') return null;
+    var e = n.entities;
+    if (!e.days.length && !e.banks.length && !e.refs.length) return null;
+    return CONCEPT_DATA_INTENT[((ctx.entities && ctx.entities.concepts) || [])[0]] || null;
+  }
   function mergeEntities(now, prev) {
     var out = {};
     Object.keys(now).forEach(function (k) { out[k] = now[k].length ? now[k] : ((prev && prev[k]) || []).slice(); });
@@ -674,7 +683,7 @@
     } else if (follow) {
       n.entities = mergeEntities(n.entities, context.entities);
       if (!BARE_WHY_RE.test(n.text.trim()) && qtype === 'explain') qtype = context.qtype || qtype; // "and on day 60?" keeps the question type
-      pick = { intent: context.intent, score: 1 };
+      pick = { intent: conceptFollowIntent(n, context) || context.intent, score: 1 };
     } else if (conceptQuestion(n)) {
       pick = { intent: 'concept', score: 1 };
     } else {

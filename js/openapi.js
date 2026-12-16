@@ -74,7 +74,7 @@
     opts = opts || {};
     var D = Data(), bank = consent.bank;
     var key = D.statementSampleKey(d, opts.path || null);
-    var set = key ? D.STATEMENT_SETS[key] : null;
+    var set = key ? D.statementSet(d, key) : null; // follows the active dataset's charges (BUG-007)
     var generatedAt = set ? set.createdAt : d.asOf.timestamp;
     var accounts = D.ACCOUNTS.filter(function (a) { return a.bank === bank; }).map(function (a) {
       var st = set ? set.statements.filter(function (s) { return s.account === a.account; })[0] : null;

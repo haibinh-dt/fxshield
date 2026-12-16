@@ -9,33 +9,33 @@ Source of every fact: the repository on 16 Dec 2026, after Prompt 6. Test number
 | index.html | 55 | app entry (run) |
 | bank-portal.html | 175 | simulated bank platform (run) |
 | css/style.css | 239 | styles (run) |
-| js/data.js | 334 | synthetic data + sample files (run) |
+| js/data.js | 376 | synthetic data + sample files (run) |
 | js/import.js | 625 | parsing, validation, mapping (run) |
 | js/openapi.js | 370 | mocked Open API + bank hand-off (run) |
 | js/engine.js | 897 | pure finance functions (run) |
-| js/chat.js | 709 | offline chatbot (run) |
+| js/chat.js | 718 | offline chatbot (run) |
 | js/ui.js | 1235 | rendering, roles, events (run) |
-| README.md | 201 | instructions (marker) |
+| README.md | 202 | instructions (marker) |
 | CLAUDE.md | 82 | build rules (evidence) |
-| tests/run.js | 1667 | test suite (evidence) |
+| tests/run.js | 1722 | test suite (evidence) |
 | tests/chat-heldout.js | 26 | held-out chatbot questions (evidence) |
-| docs/build-log.md | 216 | bugs, checks, limitations (evidence) |
-| docs/prompt-log.md | 458 | phase log (evidence) |
-| docs/report-facts.md | 183 | this file (evidence) |
+| docs/build-log.md | 239 | bugs, checks, limitations (evidence) |
+| docs/prompt-log.md | 486 | phase log (evidence) |
+| docs/report-facts.md | 188 | this file (evidence) |
 
-- App files (index.html, bank-portal.html, css/, js/): 4639 lines.
+- App files (index.html, bank-portal.html, css/, js/): 4690 lines.
 
 ## Tests (node tests/run.js)
 
-- Total: 143 passed, 0 failed, 143 total.
+- Total: 145 passed, 0 failed, 145 total.
 - By group:
   - engine reference 39/39 – D, X, L, E, S, K, B, U, F tests
   - policy & options 15/15 – P, M, O tests
   - validation & import 23/23 – I and V tests other than the mapping ids
   - mapping 5/5 – I02, I03, I04, I05, I17
   - open banking & confirmations 19/19 – OA and C (swap confirmation) tests
-  - chatbot 23/23 – CH01–CH23
-  - UI smoke 15/15 – R01–R15 (stub DOM, no browser)
+  - chatbot 24/24 – CH01–CH24
+  - UI smoke 16/16 – R01–R16 (stub DOM, no browser)
   - audit 4/4 – A01–A04
 - Group rule: `groupOf(id)` in tests/run.js strips the trailing number/letter from the id.
 - Test history (before code → after code), from docs/prompt-log.md:
@@ -44,6 +44,7 @@ Source of every fact: the repository on 16 Dec 2026, after Prompt 6. Test number
   - 5b review: 135/3/138 → 138/138
   - Chatbot v2: 137/5/142 → 142/142
   - Prompt 6: 142/1/143 (R15 written first) → 143/143
+  - Phase 6 review: 143/1/144 (R16 first) → 144/144; then 144/1/145 (CH24 first) → 145/145
 - Held-out chatbot test: `tests/chat-heldout.js`. It is report only and never fails the suite.
 
 ## Reference numbers and the functions that produce them (all in js/engine.js unless named)
@@ -96,7 +97,8 @@ Source of every fact: the repository on 16 Dec 2026, after Prompt 6. Test number
 - Indicative SIM-BANK-A curve: Day 60 25,300; Day 75 25,340; Day 82 25,358.7. Produced by `FXOpenAPI.indicativeRate`. Test OA11.
 - Consent CNS-SIMA-D45-1: 4 read-only scopes, expires Day 135 (13 Nov 2026), no payment initiation. Produced by `FXOpenAPI` consent functions. Tests OA01, OA02.
 - Open API feed Path A, both banks: balances VND 6,289.0m + 3,259.0m, actual 2,548.0m, residual 0.0, as of Day 76. Test OA05.
-- Open API feed Path B, both banks: VND 6,542.4m + 3,007.0m, 2,549.4m, residual 0.0. Stub-DOM demo run, Prompt 6.
+- Open API feed Path B, both banks (REF-DELAY): VND 6,542.4m + 3,007.0m, 2,549.4m, residual 0.0. Stub-DOM demo run, Prompt 6.
+- REF0 + imported Day-45 change + Path B, both banks: SIMA-VND 6,541.4m, SIMB-VND 3,008.0m (FEE-D60 posted at SIM-BANK-A), 2,549.4m, residual 0.0. Path A on the same route: 2,548.0m, residual 0.0. Produced by `FXData.statementSet`, `FXOpenAPI.mockApiResponse`, `settle`. Test R16.
 - ERP sample: 3 rows, 2 valid, 1 rejected (row 4 "UDS" → CURRENCY_NOT_SUPPORTED), valid total USD 100,000. Produced by `FXImport.parseCsv` and `FXImport.validate`. Test I07.
 - Mapping confidence: name × 0.7 + type × 0.3, minimum 60.0%. "Loai CN" 73.8%; "Ghi chú" no match (best 35.4%). Produced by `FXImport` mapping suggester. Tests I03, I04.
 - Audit: SHA-256 hash chain. Produced by `auditAppend` and `auditVerify`. Tests A01–A04.
@@ -129,9 +131,12 @@ Source of every fact: the repository on 16 Dec 2026, after Prompt 6. Test number
   - Test: R15.
 - **BUG-007** – REF0 + imported Day-45 change + Path B + feeds → residual +1.0m. FEE-D60 MISSING, unmatched posting API-SIMB-20260914-0005, bank-recorded 2,550.4m.
   - How found: Prompt 6 walk-through.
-  - NOT FIXED: the synthetic Path-B feed and statement carry REF-DELAY's charges.
-  - Workaround: the demo stays on REF-DELAY.
-  - Test: none (Known limitations).
+  - Fix (Phase 6 review): the Path A/B bank data (feed and statement) is built for the active dataset (`FXData.statementSet`): charges follow `d.charges` and closing balances are recomputed. REF-DELAY bank data unchanged.
+  - Test: R16.
+- **BUG-008** – A follow-up after a concept answer ("explain maturity ladder" → "and on day 75?") repeated the concept.
+  - How found: Prompt 6 walk-through.
+  - Fix: a follow-up with a day, bank or record switches to the concept's data intent (maturity ladder → gap, cover → exposure, confirmation → options, open banking consent → consent).
+  - Test: CH24.
 
 ## Chatbot held-out results
 
@@ -156,7 +161,7 @@ Common to both sets: 19 questions, dataset REF-DELAY, no previous question; the 
 
 **Other.**
 - Not tuned to the held-out sets: no held-out sentence was added to the examples or synonyms.
-- Prompt 6 finding: a follow-up to a concept answer ("explain maturity ladder" → "and on day 75?") repeats the concept answer. Follow-ups to data answers use the new entity ("what is our usd balance on day 60" → "and on day 75?" → Day 75 answer).
+- Follow-up after a concept answer: "explain maturity ladder" → "and on day 75?" → gap answer for Day 75 (BUG-008, CH24). Follow-ups carry one turn only (Known limitations).
 
 ## Manual browser checks (by the student, file://)
 

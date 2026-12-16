@@ -455,4 +455,32 @@ official held-out set…" + "Prompt 6 – Final check and evidence pack (no new 
 - `docs/report-facts.md` (new): facts only.
 - Result: 143 passed, 0 failed, 143 total. Held-out (official set) 13/19 = 68.4%.
 
+**What I changed:** Reviewed the final audit and the scripted walk-through, which found three bugs (a CFO decision re-dated to the feed day, empty brackets on imported schedule lines, and a +1.0m residual on REF0 with Path B). The AI fixed the first two and only logged the third; I asked for the third to be fixed as well, because a marker exploring other datasets could reach it, and for chat follow-ups to work after concept answers. I also reduced the chatbot evaluation to one official held-out set, keeping the retired set's results in the build log.
+
+## 2026-12-16 – Phase 6 review (two bug fixes)
+
+**Prompt (short quote):** "Phase 6 review – two bug fixes, tests first: 1. BUG-007 … 2. Chat follow-up after a concept
+answer … 3. Update README and docs/report-facts.md if any value or step changes."
+
+**What was produced:**
+- BUG-007 (fixed):
+  - R16 was written first and failed: "Path B feeds residual 0.0: expected 0, got 1000000" (144 total).
+  - `js/data.js` has new `statementSet(d, key)` / `statementXml(d, key)`. The Path A/B bank data now posts the active
+    dataset's charges (REF0: FEE-D60 at SIM-BANK-A, SIMA-20260830-0006) and recomputes closing balances.
+  - `js/openapi.js` (feed) and `js/ui.js` ("Load sample" statement) use it.
+  - REF0 + change + Path B now gives 2,549.4m, residual 0.0; Path A gives 2,548.0m, residual 0.0.
+  - REF-DELAY's bank data is byte-identical.
+- Chat follow-up after a concept (BUG-008):
+  - CH24 was written first and failed: "expected gap, got concept" (145 total).
+  - `js/chat.js` has new `CONCEPT_DATA_INTENT`: maturity ladder → gap, cover → exposure, confirmation → options,
+    open banking consent → consent. It applies only when the follow-up names a day, bank or record.
+- `docs/build-log.md`:
+  - BUG-007 rewritten as fixed; BUG-008 added.
+  - Known limitations: the BUG-007 item was removed and "Chat follow-ups only carry one turn" was added.
+- README:
+  - Demo steps 17–18 are now `explain maturity ladder` → `and on day 75?`.
+  - Test count 145; limitations re-copied.
+- `docs/report-facts.md` updated.
+- Result: 145 passed, 0 failed, 145 total. Held-out (official set) unchanged at 13/19 = 68.4%.
+
 **What I changed:** ____

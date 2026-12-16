@@ -307,6 +307,48 @@
   ];
   var SAMPLE_CAMT053 = {};
   Object.keys(STATEMENT_SETS).forEach(function (k) { SAMPLE_CAMT053[k] = camtDoc(STATEMENT_SETS[k]); });
+  // BUG-007: the Path A/B bank data must follow the active dataset. The banks post the charges the dataset expects
+  // (`d.charges`): REF-DELAY expects FEE-D75 at SIM-BANK-B (the stored sets, unchanged); REF0 with an imported Day-45
+  // change still expects its own FEE-D60 at SIM-BANK-A. Charge entries the dataset does not expect are dropped, missing
+  // ones are added to that bank's VND statement, and its closing balance is recomputed (integer VND).
+  var SVCR_PREFIX = { 'SIM-BANK-A': 'SIMA', 'SIM-BANK-B': 'SIMB' };
+  function amtStr(vnd) { return vnd + '.00'; }
+  function amtNum(str) { return Number(String(str).split('.')[0]); }
+  function statementSet(d, key) {
+    var base = STATEMENT_SETS[key];
+    if (!base || (key !== 'A' && key !== 'B') || !d) return base || null;
+    var charges = d.charges || [], set = JSON.parse(JSON.stringify(base));
+    var isCharge = function (ref) { return /^FEE-/.test(ref); };
+    var wanted = {}; charges.forEach(function (c) { wanted[c.id + '|' + c.bank] = c; });
+    var present = {}, changed = {};
+    set.statements.forEach(function (st) {
+      st.entries = st.entries.filter(function (e) {
+        if (!isCharge(e.ref)) return true;
+        if (wanted[e.ref + '|' + st.bank]) { present[e.ref + '|' + st.bank] = true; return true; }
+        changed[st.id] = true; return false;
+      });
+    });
+    charges.forEach(function (c) {
+      if (present[c.id + '|' + c.bank]) return;
+      var st = set.statements.filter(function (x) { return x.bank === c.bank && x.ccy === 'VND'; })[0];
+      if (!st) return;
+      var date = ts(c.day, '00:00').slice(0, 10), compact = date.replace(/-/g, ''), prefix = SVCR_PREFIX[c.bank] + '-' + compact + '-';
+      var seq = 0;
+      set.statements.forEach(function (x) { x.entries.forEach(function (e) {
+        if (e.svcrRef.indexOf(prefix) === 0) seq = Math.max(seq, Number(e.svcrRef.slice(prefix.length)));
+      }); });
+      st.entries.push(e('', amtStr(c.vnd), 'DBIT', date, prefix + String(seq + 1).padStart(4, '0'), c.id, c.description));
+      changed[st.id] = true;
+    });
+    set.statements.forEach(function (st) {
+      if (!changed[st.id]) return;
+      st.entries.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+      st.entries.forEach(function (x, i) { x.n = String(i + 1); });
+      st.close = amtStr(st.entries.reduce(function (t, x) { return t + (x.cd === 'DBIT' ? -1 : 1) * amtNum(x.amt); }, amtNum(st.open)));
+    });
+    return set;
+  }
+  function statementXml(d, key) { var set = statementSet(d, key); return set ? camtDoc(set) : null; }
   // Which statement sample fits the dataset: its own (REF-POSTING), else the settlement path (null = no path chosen yet).
   function statementSampleKey(d, path) {
     if (d.statementSample) return d.statementSample;
@@ -322,7 +364,7 @@
     samples: samples,
     STATEMENT_SETS: STATEMENT_SETS, ACCOUNTS: ACCOUNTS, STATEMENT_CREATED: STATEMENT_CREATED,
     BANNER: 'Synthetic data – decision support only – no trading, payments or advice',
-    statementSampleKey: statementSampleKey,
+    statementSampleKey: statementSampleKey, statementSet: statementSet, statementXml: statementXml,
     ts: ts, dayDate: dayDate, decisionStamp: decisionStamp, sentLabel: sentLabel,
     stressBands: stressBands,
     // Factories return a fresh copy each call, so callers can never corrupt the reference data.

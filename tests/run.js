@@ -1329,6 +1329,45 @@ test('R15', 'decision stamps keep the day of the decision (Path B on Day 45 stil
   v.click('approve-mapping'); v.click('do-import'); v.click('nav', { 'data-screen': 'exposure' });
   ok(v.el('main').innerHTML.indexOf('()') < 0, 'no empty bank brackets');
 });
+test('R16', 'BUG-007: REF0 + imported Day-45 change + Path B + both bank feeds reconciles (2,549.4m, residual 0.0); bank data follows the active dataset\'s charges (FEE-D60 at SIM-BANK-A); statement route and Path A too; REF-DELAY bank data unchanged', function () {
+  function ref0WithChange(u) {
+    u.change('sel-dataset', 'REF0'); u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'erp' });
+    u.click('approve-mapping'); u.click('do-import');
+  }
+  function choose(u, path) {
+    u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': path });
+    if (path === 'B') {
+      var OA = u.ctx.FXOpenAPI, d = u.state().ds.REF0.data;
+      u.message(u.opened[u.opened.length - 1].win, OA.createConfirmation(OA.handoffPayload(d), { usd: 10000, nearDay: 60, farDay: 75 }, D.ts(45, '10:20')));
+    }
+    u.change('sel-role', 'ACCOUNTANT');
+  }
+  function feeds(u) {
+    u.click('nav', { 'data-screen': 'banks' });
+    u.click('connect-bank', { 'data-bank': 'SIM-BANK-A' }); u.click('approve-consent');
+    u.click('connect-bank', { 'data-bank': 'SIM-BANK-B' }); u.click('approve-consent');
+  }
+  function check(u, path, vndM, label) {
+    var d = u.state().ds.REF0.data, a = u.ctx.FXEngine.analyse(d, { choice: path });
+    eq(a.bridge.residualVnd, 0, label + ' residual 0.0');
+    eq(a.bridge.bankRecordedVnd, vndM, label + ' bank-recorded');
+    var st = a.settlement;
+    ok(!st.postingChecks.some(function (m) { return m.status !== 'MATCHED'; }), label + ' every leg and charge MATCHED: ' + JSON.stringify(st.postingChecks.filter(function (m) { return m.status !== 'MATCHED'; }).map(function (m) { return m.ref + ' ' + m.status; })));
+    ok(!(st.unmatchedPostings || []).length, label + ' no unmatched postings');
+    u.click('nav', { 'data-screen': 'settlement' });
+    ok(u.el('main').innerHTML.indexOf('residual 0.0m') >= 0, label + ' screen shows residual 0.0m');
+  }
+  var u = uiHarness({}); ref0WithChange(u);
+  ok(u.state().ds.REF0.data.obligations[0].changeHistory.some(function (c) { return c.id === 'CHG-001'; }), 'change imported');
+  choose(u, 'B'); feeds(u); check(u, 'B', 2549400000, 'Path B feeds');
+  var v = uiHarness({}); ref0WithChange(v); choose(v, 'B');
+  v.click('nav', { 'data-screen': 'import' }); v.click('load-sample', { 'data-kind': 'camt' }); v.click('do-import');
+  check(v, 'B', 2549400000, 'Path B statement');
+  var w = uiHarness({}); ref0WithChange(w); choose(w, 'A'); feeds(w); check(w, 'A', 2548000000, 'Path A feeds');
+  // REF-DELAY keeps its reference bank data exactly
+  eq(D.statementXml(ds('REF-DELAY'), 'B'), D.samples.camt053.B, 'REF-DELAY Path B statement unchanged');
+  eq(D.statementXml(ds('REF-DELAY'), 'A'), D.samples.camt053.A, 'REF-DELAY Path A statement unchanged');
+});
 // ---------------------------------------------------------------- chatbot "Ask FXShield" (js/chat.js, pure)
 console.log('Chatbot (js/chat.js)');
 function chatState(name, choice, data) { return { data: data || ds(name), choice: choice || null, bands: D.stressBands }; }
@@ -1584,6 +1623,22 @@ test('CH23', 'calculator defaults come from one shared constant (FXEngine.policy
     ok(/policyDefaults\(/.test(src), p + ' reads E.policyDefaults');
   });
   var r = ask('explain the policy calculator'); ok(/\bFEASIBLE\b/.test(r.text), 'status printed: ' + r.text); has(r, '52.3%'); has(r, 'USD 53,000');
+});
+test('CH24', 'follow-up after a concept answer: a short follow-up with a day/bank/record switches to the related data intent (maturity ladder -> gap, cover -> exposure, confirmation -> options, consent -> consent/openbanking); without an entity it stays on the concept', function () {
+  var st = chatState('REF-DELAY');
+  var c1 = C.answer('explain maturity ladder', st); eq(c1.intent, 'concept');
+  var f1 = C.answer('and on day 75?', st, c1.context);
+  eq(f1.intent, 'gap'); eq(f1.followUp, true); has(f1, 'No USD gap on Day 75'); has(f1, 'USD 40,000');
+  eq(C.answer('and on day 60?', st, f1.context).intent, 'gap', 'the next follow-up stays on the data intent');
+  var c2 = C.answer('what is cover', st); eq(c2.intent, 'concept');
+  var f2 = C.answer('and for INV-001?', st, c2.context); eq(f2.intent, 'exposure'); eq(f2.followUp, true); has(f2, 'USD 40,000');
+  var c3 = C.answer('explain confirmation', st); eq(c3.intent, 'concept');
+  var f3 = C.answer('and on SIM-BANK-A?', st, c3.context); eq(f3.intent, 'options'); eq(f3.followUp, true);
+  var c4 = C.answer('what is open banking consent', st); eq(c4.intent, 'concept');
+  var f4 = C.answer('and SIM-BANK-B?', st, c4.context); eq(f4.intent, 'consent'); eq(f4.followUp, true); has(f4, 'SIM-BANK-B');
+  var w = C.answer('why?', st, c1.context); eq(w.intent, 'concept', 'bare "why?" has no entity: stays on the concept');
+  var a1 = C.answer('explain audit chain', st), a2 = C.answer('and on day 75?', st, a1.context);
+  eq(a2.intent, 'concept', 'a concept without a related data intent stays on the concept');
 });
 test('R14', 'UI chat: "Show how I understood this", "More detail" and "Go to screen" update one message only and keep scrollTop; a new message scrolls to the bottom; Did you mean + follow-up', function () {
   var u = uiHarness({});
