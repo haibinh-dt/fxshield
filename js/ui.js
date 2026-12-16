@@ -121,7 +121,7 @@
     if (state.role === 'BANK') { main.innerHTML = bankRoleView(); return; }
     var a = view();
     var html = {
-      dashboard: dashboardView, import: function () { return placeholderView(2); }, exposure: exposureView,
+      dashboard: dashboardView, import: importView, exposure: exposureView,
       banks: function () { return placeholderView(4); }, settlement: settlementView, exceptions: exceptionsView, audit: auditView
     }[state.screen](a);
     if (!storageOk) html = '<div class="note">Browser storage is unavailable: changes will be lost when the page closes.</div>' + html;
@@ -508,6 +508,218 @@
         '<div class="note">Known limit: deleting the newest entry cannot be detected without an external anchor (see docs/build-log.md).</div></div>';
   }
 
+  // ---------------------------------------------------------------- 2 Import & mapping
+  // Parsing, mapping suggestions, validation and merging all happen in FXImport (pure); this only renders and wires events.
+  var IM = window.FXImport;
+  var stage = null;          // the file being imported (in memory only)
+  var importResult = null;   // message after the last import
+  var SOURCES = [
+    { kind: 'erp', title: 'ERP AR/AP payment schedule', format: 'CSV', accept: '.csv,text/csv', sample: 'erpCsv', sampleName: 'sample-erp-ar-ap.csv',
+      desc: 'Invoices and payment schedules exported from the ERP. Headers may be in Vietnamese or any order: FXShield suggests the mapping.' },
+    { kind: 'forward', title: 'Forward confirmations', format: 'JSON', accept: '.json,application/json', sample: 'forwardsJson', sampleName: 'sample-forward-confirmations.json',
+      desc: 'Confirmations exported from the banks\' platforms – validation only. The sample adds no hedge: new hedges enter through the bank platform (Prompt 4).' },
+    { kind: 'camt', title: 'Bank statement', format: 'ISO 20022 camt.053 XML', accept: '.xml,text/xml,application/xml', sample: 'camt053', sampleName: 'sample-camt053.xml',
+      desc: 'End-of-day statement per account (account, currency, booking/value date, amount, credit/debit, reference). Becomes bank postings for matching. The sample follows the CFO\'s chosen path.' }
+  ];
+  function savedMappings() { if (!state.mappings) state.mappings = {}; return state.mappings; }
+  function sourceOf(kind) { return SOURCES.filter(function (x) { return x.kind === kind; })[0]; }
+
+  function handleImportText(kind, text, fileName) {
+    importResult = null;
+    stage = { kind: kind, fileName: fileName, error: null };
+    if (kind === 'erp') {
+      var p = IM.parseCsv(text);
+      if (!p.ok) { stage.error = p.error; return; }
+      var sig = IM.headerSignature(p.headers), saved = savedMappings()[sig];
+      var sg = IM.suggestMapping(p, 'erp', saved ? saved.fields : null);
+      stage.parsed = p; stage.signature = sig; stage.suggestion = sg; stage.manual = {};
+      stage.fields = sg.columns.map(function (c) { return c.field; });
+      stage.approved = !!(saved && sg.columns.length && sg.columns[0].source === 'saved');
+      stage.savedAt = saved ? saved.at : null;
+      if (stage.approved) runImportValidation();
+    } else if (kind === 'forward') {
+      var j = IM.parseForwardsJson(text);
+      if (!j.ok) { stage.error = j.error; return; }
+      stage.records = j.records; runImportValidation();
+    } else {
+      var c = IM.parseCamt053(text);
+      if (!c.ok) { stage.error = c.error; return; }
+      stage.camt = c; stage.records = c.records; runImportValidation();
+    }
+  }
+  function runImportValidation() {
+    var d = slice().data, ctx = IM.contextFor(d, stage.kind === 'camt' ? 'bankEntry' : stage.kind, { banks: D.BANKS });
+    if (stage.kind === 'erp') {
+      stage.validation = IM.validate('erp', IM.applyMapping(stage.parsed, stage.fields), ctx);
+    } else if (stage.kind === 'forward') {
+      stage.validation = IM.validate('forward', stage.records, ctx);
+      // Finance checks from the engine (allocation cap / over-hedge) for each new confirmation.
+      stage.engineChecks = {};
+      stage.validation.rows.forEach(function (r) {
+        if (r.status !== 'VALID') return;
+        var x = r.value;
+        stage.engineChecks[r.rowNo] = E.validateConfirmation({ id: x.id, entity: x.entity, bank: x.bank, side: x.side, usd: x.usd, rate: x.rate,
+          tradeDay: x.tradeDate, valueDay: x.valueDate, obligationId: x.obligationId, authorisedSignatory: x.authorisedSignatory }, d);
+      });
+    } else {
+      stage.validation = IM.validate('bankEntry', stage.records, IM.withStatements(ctx, stage.camt.statements));
+    }
+  }
+  function doImport() {
+    var s = slice(), v = stage.validation, r, src = stage.fileName;
+    var rejectedRows = v.rows.filter(function (x) { return x.status === 'INVALID'; }).map(function (x) {
+      return { row: x.rowNo, codes: x.errors.map(function (e) { return e.code; }) };
+    });
+    if (stage.kind === 'erp') {
+      r = IM.importErp(s.data, v, { timestamp: nowStamp(), source: src, recordedBy: ROLE_LABEL[state.role] });
+      s.data = r.data;
+      audit('IMPORT_ERP_CSV', { file: src, mappingSignature: stage.signature, rows: v.summary.total, imported: v.summary.valid,
+        rejected: v.summary.invalid, rejectedRows: rejectedRows, added: r.added, updated: r.updated, unchanged: r.unchanged,
+        scheduleChanges: r.changes.map(function (c) { return { id: c.id, before: c.before, after: c.after }; }) });
+      importResult = 'ERP import: ' + v.summary.valid + ' rows imported, ' + v.summary.invalid + ' rejected. ' +
+        (r.added.length ? 'Added ' + r.added.join(', ') + '. ' : '') + (r.updated.length ? 'Updated ' + r.updated.join(', ') + '. ' : '') +
+        (r.unchanged.length ? 'Unchanged ' + r.unchanged.join(', ') + '. ' : '') +
+        (r.changes.length ? 'Schedule change recorded: ' + r.changes.map(function (c) { return c.id; }).join(', ') + '. ' : '');
+    } else if (stage.kind === 'forward') {
+      r = IM.importForwards(s.data, v);
+      s.data = r.data;
+      audit('IMPORT_FORWARD_CONFIRMATIONS', { file: src, added: r.added, alreadyRecorded: r.skipped, rejected: r.rejected, rejectedRows: rejectedRows });
+      importResult = 'Forward confirmations: ' + (r.added.length ? 'added ' + r.added.join(', ') : 'nothing new') + ', ' + r.skipped +
+        ' already recorded, ' + r.rejected + ' rejected. ';
+    } else {
+      r = IM.importBankStatement(s.data, stage.camt, v);
+      s.data = r.data;
+      audit('IMPORT_BANK_STATEMENT', { file: src, messageId: stage.camt.messageId, statements: stage.camt.statements.length,
+        entries: v.summary.total, postingsAdded: r.added, alreadyRecorded: r.skipped, rejected: r.rejected, rejectedRows: rejectedRows,
+        asOfDay: r.data.asOf.day });
+      importResult = 'Bank statement: ' + r.added.length + ' postings added, ' + r.skipped + ' entries already recorded, ' + r.rejected + ' rejected.' +
+        (r.asOfChanged ? ' As-of moved to Day ' + r.data.asOf.day + ' (statement date). ' : ' ');
+    }
+    importResult += 'All screens recalculated.';
+    stage = null;
+  }
+
+  function importView() {
+    var html = '<h1>Import &amp; mapping</h1><p class="lede">Load the sample files or your own. Every source goes through the same validation layer ' +
+      '(schema, types, currency, entity, duplicates, totals) before anything is imported. Imports are written to the audit log.</p>';
+    if (importResult) html += '<div class="result-ok" style="margin-bottom:16px">' + esc(importResult) + '</div>';
+    html += '<div class="grid-3">' + SOURCES.map(function (src) {
+      return '<div class="card source' + (stage && stage.kind === src.kind ? ' active' : '') + '"><div class="card-head"><h2>' + esc(src.title) + '</h2>' +
+        badge(src.format, 'type') + '</div><p class="muted small">' + esc(src.desc) + '</p><div class="btn-row">' +
+        '<button type="button" class="btn btn-sm" data-action="load-sample" data-kind="' + src.kind + '">Load sample</button>' +
+        '<label class="btn btn-ghost btn-sm filebtn">Choose file…<input type="file" data-file-kind="' + src.kind + '" accept="' + src.accept + '"></label>' +
+        '</div></div>';
+    }).join('') + '</div>';
+    if (stage) html += stageView();
+    var maps = Object.keys(savedMappings());
+    html += '<div class="card"><div class="card-head"><h2>Approved mappings remembered</h2>' +
+      (maps.length ? '<button type="button" class="btn btn-ghost btn-sm" data-action="forget-mappings">Forget saved mappings</button>' : '') + '</div>' +
+      (maps.length ? maps.map(function (k) {
+        return '<div class="small"><span class="mono">' + esc(k) + '</span> – approved ' + when(savedMappings()[k].at) + '</div>';
+      }).join('') : '<p class="muted small">None yet. Approving a mapping stores it in this browser; the same headers are mapped automatically next time.</p>') + '</div>';
+    return html;
+  }
+
+  function stageView() {
+    var src = sourceOf(stage.kind);
+    var head = '<div class="card"><div class="card-head"><h2>' + esc(src.title) + ': ' + esc(stage.fileName) + '</h2>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-action="cancel-import">Cancel</button></div>';
+    if (stage.error) return head + '<div class="result-bad">' + esc(stage.error) + '</div></div>';
+    var html = head;
+    if (stage.kind === 'erp') html += mappingView();
+    if (stage.kind === 'camt') html += statementsView();
+    if (stage.validation) html += validationView();
+    return html + '</div>';
+  }
+
+  function mappingView() {
+    var sg = stage.suggestion, fields = IM.SCHEMAS.erp.fields;
+    var counts = {};
+    stage.fields.forEach(function (f) { if (f) counts[f] = (counts[f] || 0) + 1; });
+    var dupFields = Object.keys(counts).filter(function (f) { return counts[f] > 1; });
+    var missing = IM.missingRequired('erp', stage.fields);
+    var rows = sg.columns.map(function (c, i) {
+      var f = stage.fields[i], manual = stage.manual[i];
+      var options = '<option value="">— ignore —</option>' + fields.map(function (sf) {
+        return '<option value="' + sf.field + '"' + (sf.field === f ? ' selected' : '') + '>' + esc(sf.label) + (sf.required ? ' *' : '') + '</option>';
+      }).join('');
+      var score = c.scores.filter(function (x) { return x.field === f; })[0];
+      var conf;
+      if (manual) conf = badge('MANUAL', 'info');
+      else if (c.source === 'saved') conf = badge('SAVED', 'ok') + (score ? ' <span class="small muted">' + fmt.pct(score.confidence) + '</span>' : '');
+      else if (f) conf = confBar(c.confidence) + '<div class="small muted">name ' + fmt.num(score.nameScore, 2) + ' · type ' + fmt.num(score.typeScore, 2) + '</div>';
+      else conf = badge('NO CONFIDENT MATCH', 'warn') + '<div class="small muted">best: ' + esc(fieldLabel(c.best.field)) + ' ' + fmt.pct(c.best.confidence) + '</div>';
+      return '<tr><td><b>' + esc(c.header) + '</b></td><td class="small">' + c.samples.map(esc).join('<br>') + '</td>' +
+        '<td><select data-map-col="' + i + '">' + options + '</select></td><td>' + conf + '</td></tr>';
+    }).join('');
+    var canApprove = !missing.length && !dupFields.length;
+    return '<div class="card-head" style="margin-top:6px"><h3 style="margin:0">AI-assisted mapping (heuristic, human-approved)</h3>' +
+      (stage.approved ? badge(stage.savedAt ? 'APPROVED · SAVED MAPPING' : 'APPROVED', 'ok') : badge('NEEDS APPROVAL', 'PENDING')) + '</div>' +
+      '<p class="small muted">Each header is scored against each FXShield field: name similarity (lower-case, accents removed, synonyms list) × ' +
+      fmt.num(IM.NAME_WEIGHT, 1) + ' + data-type check of the first rows (date, number, currency code, id pattern) × ' + fmt.num(IM.TYPE_WEIGHT, 1) +
+      '. Below ' + fmt.pct(IM.CONFIDENT) + ' no field is suggested. Change any field, then approve. Nothing is imported before approval.</p>' +
+      '<div class="table-wrap"><table><tr><th>File header</th><th>Sample values</th><th>Maps to FXShield field</th><th>Confidence</th></tr>' + rows + '</table></div>' +
+      (missing.length ? '<div class="note">Required fields not mapped: ' + esc(missing.map(fieldLabel).join(', ')) + '</div>' : '') +
+      (dupFields.length ? '<div class="note">Mapped more than once: ' + esc(dupFields.map(fieldLabel).join(', ')) + '</div>' : '') +
+      (stage.approved ? (stage.savedAt ? '<div class="note">Using your saved mapping approved ' + when(stage.savedAt) + '. Change a field to re-approve.</div>' : '')
+        : '<div class="btn-row"><button type="button" class="btn" data-action="approve-mapping"' + (canApprove ? '' : ' disabled') + '>Approve mapping</button></div>');
+  }
+  function fieldLabel(f) { var sf = IM.schemaField(IM.SCHEMAS.erp, f); return sf ? sf.label : f; }
+  function confBar(c) {
+    var cls = c >= 0.85 ? 'ok' : 'warn';
+    return '<div class="conf"><div class="conf-bar ' + cls + '" style="width:' + Math.round(c * 100) + '%"></div></div><b class="small">' + fmt.pct(c) + '</b>';
+  }
+
+  function statementsView() {
+    var c = stage.camt;
+    return '<h3>Statements in file ' + esc(c.messageId || '') + '</h3><div class="table-wrap"><table><tr><th>Statement</th><th>Bank</th><th>Account</th><th>Ccy</th>' +
+      '<th>Owner</th><th class="r">Opening</th><th class="r">Closing</th><th class="r">Entries</th></tr>' +
+      c.statements.map(function (s) {
+        return '<tr><td class="mono">' + esc(s.id) + '</td><td>' + esc(s.bank) + '</td><td class="mono">' + esc(s.account) + '</td><td>' + esc(s.currency) + '</td>' +
+          '<td>' + esc(s.owner) + '</td><td class="r">' + (s.openingBalance == null ? '–' : fmt.num(s.openingBalance, 0)) + '</td>' +
+          '<td class="r">' + (s.closingBalance == null ? '–' : fmt.num(s.closingBalance, 0)) + '</td><td class="r">' + s.entries.length + '</td></tr>';
+      }).join('') + '</table></div>';
+  }
+
+  function validationView() {
+    var v = stage.validation, sm = v.summary;
+    var tot = Object.keys(sm.totals).map(function (k) { return k.toUpperCase() + ' ' + fmt.num(sm.totals[k], 0); }).join(' · ');
+    var rows = v.rows.map(function (r) {
+      var msgs = r.errors.map(function (e) { return '<div class="err"><b>' + esc(e.code) + '</b> ' + esc(e.message) + '</div>'; })
+        .concat(r.warnings.map(function (w) { return '<div class="warn-msg"><b>' + esc(w.code) + '</b> ' + esc(w.message) + '</div>'; }));
+      var ec = stage.engineChecks && stage.engineChecks[r.rowNo];
+      if (ec && ec.allocation) {
+        msgs.push('<div class="small muted">Allocation to ' + esc(r.value.obligationId) + ': ' + usd(ec.allocation.allocatedUsd) + ' of ' + usd(ec.allocation.capUsd) + ' unhedged</div>');
+        ec.warnings.forEach(function (w) { msgs.push('<div class="warn-msg"><b>' + esc(w.code) + '</b> ' + esc(w.message) + '</div>'); });
+      }
+      return '<tr class="' + (r.status === 'INVALID' ? 'row-diff' : '') + '"><td>' + r.rowNo + '</td><td>' + rowSummary(r) + '</td>' +
+        '<td>' + badge(r.status === 'SKIP' ? 'ALREADY RECORDED' : r.status, r.status === 'VALID' ? 'ok' : (r.status === 'SKIP' ? 'info' : 'bad')) + '</td>' +
+        '<td class="small">' + msgs.join('') + '</td></tr>';
+    }).join('');
+    var label = stage.kind === 'erp' ? 'rows' : (stage.kind === 'forward' ? 'confirmations' : 'entries');
+    return '<h3>Validation</h3><p><b>' + sm.total + '</b> ' + label + ' · <b>' + sm.valid + '</b> valid · <b>' + sm.invalid + '</b> rejected · <b>' +
+      sm.skipped + '</b> already recorded' + (tot ? ' · valid totals ' + esc(tot) : '') + '</p>' +
+      (v.fileErrors.length ? '<div class="result-bad">' + v.fileErrors.map(function (e) { return esc(e.code + ': ' + e.message); }).join('<br>') + '</div>' : '') +
+      '<div class="table-wrap"><table><tr><th>' + (stage.kind === 'erp' ? 'Line' : '#') + '</th><th>Record</th><th>Status</th><th>Checks</th></tr>' + rows + '</table></div>' +
+      '<div class="btn-row"><button type="button" class="btn" data-action="do-import"' + (sm.valid ? '' : ' disabled') + '>Import ' + sm.valid + ' valid ' + label +
+      (sm.invalid ? ' (' + sm.invalid + ' rejected)' : '') + '</button></div>' +
+      (sm.invalid ? '<div class="note">Rejected rows are not imported. Fix them in the source system and import again.</div>' : '');
+  }
+  function rowSummary(r) {
+    var x = r.value, raw = r.raw;
+    if (stage.kind === 'erp') {
+      return esc(raw.id || '–') + ' · ' + esc(raw.direction || '') + ' · ' + esc(raw.counterparty || '') + ' · due ' +
+        (x.dueDate != null ? day(x.dueDate) + ' (' + esc(x.dueDateIso) + ')' : esc(raw.dueDate || '–')) + ' · ' + esc(raw.currency || '') + ' ' + esc(raw.amount || '');
+    }
+    if (stage.kind === 'forward') {
+      return esc(raw.id) + ' · ' + esc(raw.bank) + ' · ' + esc(raw.side) + ' USD ' + esc(raw.usd) + ' @ ' + esc(raw.rate) + ' · ' +
+        (x.tradeDate != null ? day(x.tradeDate) : esc(raw.tradeDate)) + ' → ' + (x.valueDate != null ? day(x.valueDate) : esc(raw.valueDate)) + ' · for ' + esc(raw.obligationId);
+    }
+    return '<span class="mono">' + esc(raw.entryRef) + '</span> · ' + esc(raw.bank) + ' ' + esc(raw.account) + ' · ' + esc(raw.creditDebit) + ' ' +
+      esc(raw.currency) + ' ' + esc(raw.amount) + ' · ' + (x.valueDate != null ? day(x.valueDate) : esc(raw.valueDate)) + ' · ref ' + esc(raw.reference) +
+      (raw.description ? ' · <span class="muted">' + esc(raw.description) + '</span>' : '');
+  }
+
   // ---------------------------------------------------------------- placeholders + bank role
   function placeholderView(n) {
     var x = SCREENS.filter(function (sc) { return sc.n === n; })[0];
@@ -529,7 +741,40 @@
         state.screen = el.getAttribute('data-screen'); verifyResult = null; break;
       case 'reset':
         if (!window.confirm('Reset the demo? All decisions, escalations and audit entries are cleared and the datasets are restored.')) return;
-        state = freshState(state.datasetId, state.role, state.screen); verifyResult = null; break;
+        state = freshState(state.datasetId, state.role, state.screen); // also clears saved mappings
+        verifyResult = null; stage = null; importResult = null; break;
+      case 'load-sample':
+        var srcK = sourceOf(el.getAttribute('data-kind'));
+        if (srcK.kind === 'camt') {
+          // The statement sample follows the settlement path (CFO choice), or the dataset's own statement.
+          var key = D.statementSampleKey(s.data, E.resolvePath(s.data, s.choice));
+          if (!key) {
+            importResult = null;
+            stage = { kind: 'camt', fileName: srcK.sampleName, error: 'Choose a path before loading Day 60–75 statements. ' +
+              'The Day-60 maturity mismatch is still open: the CFO chooses Path A or Path B on the Dashboard, and the sample statement then follows that path.' };
+            break;
+          }
+          handleImportText('camt', D.samples.camt053[key], 'sample-camt053-' + key.toLowerCase() + '.xml');
+        } else {
+          handleImportText(srcK.kind, D.samples[srcK.sample], srcK.sampleName);
+        }
+        break;
+      case 'approve-mapping':
+        if (!stage || stage.kind !== 'erp') return;
+        if (IM.missingRequired('erp', stage.fields).length) return;
+        savedMappings()[stage.signature] = { fields: IM.mappingToSaved(stage.parsed.headers, stage.fields), at: nowStamp() };
+        audit('MAPPING_APPROVED', { file: stage.fileName, signature: stage.signature, mapping: stage.suggestion.columns.map(function (c, i) {
+          return { header: c.header, field: stage.fields[i], confidence: stage.manual[i] ? 'manual' : c.confidence };
+        }) });
+        stage.approved = true; stage.savedAt = null; runImportValidation(); break;
+      case 'do-import':
+        if (!stage || !stage.validation || !stage.validation.summary.valid) return;
+        if (stage.kind === 'erp' && !stage.approved) return;
+        doImport(); break;
+      case 'cancel-import':
+        stage = null; break;
+      case 'forget-mappings':
+        state.mappings = {}; break;
       case 'choose-path':
         if (state.role !== 'CFO') return;
         a = view();
@@ -592,7 +837,20 @@
   });
   document.addEventListener('change', function (ev) {
     var t = ev.target;
-    if (t.id === 'sel-dataset') { state.datasetId = t.value; verifyResult = null; save(); render(); }
+    if (t.id === 'sel-dataset') { state.datasetId = t.value; verifyResult = null; stage = null; importResult = null; save(); render(); }
+    else if (t.getAttribute && t.getAttribute('data-file-kind')) {
+      var file = t.files && t.files[0], kind = t.getAttribute('data-file-kind');
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () { handleImportText(kind, String(reader.result), file.name); render(); };
+      reader.onerror = function () { stage = { kind: kind, fileName: file.name, error: 'The file could not be read.' }; render(); };
+      reader.readAsText(file);
+    }
+    else if (t.getAttribute && t.getAttribute('data-map-col') != null) {
+      var col = Number(t.getAttribute('data-map-col'));
+      stage.fields[col] = t.value || null; stage.manual[col] = true;
+      stage.approved = false; stage.savedAt = null; stage.validation = null; render();
+    }
     else if (t.id === 'sel-role') { state.role = t.value; verifyResult = null; save(); render(); }
     else if (t.getAttribute && t.getAttribute('data-calc')) {
       slice().calc[t.getAttribute('data-calc')] = t.value; save();

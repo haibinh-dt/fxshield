@@ -339,7 +339,7 @@
       });
     });
     buildLadder(d, { openingBalances: opts.openingBalances }).shortfalls.forEach(function (s) {
-      push('LIQUIDITY_SHORTFALL', mismatchSeverity, {
+      push('LIQUIDITY_SHORTFALL', 'HIGH', { // stays HIGH while Path B awaits the bank: the cash gap is real until confirmed
         usd: s.usd, vnd: vndAt(s.usd, s.day), day: s.day, sourceIds: s.sourceIds,
         status: mismatchStatus,
         message: 'USD balance across banks falls to -' + groupNum(s.usd, 0) + ' on Day ' + s.day + '.' + resolvedText,

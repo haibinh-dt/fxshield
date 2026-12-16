@@ -27,6 +27,7 @@ All data is synthetic. Bank names are fictitious: SIM-BANK-A, SIM-BANK-B. Entity
 - js/ui.js       – rendering, roles, events, localStorage. Never computes finance numbers.
 - bank-portal.html – simulated partner-bank trading platform (separate window).
 - tests/run.js   – `node tests/run.js`, plain Node, no dependencies; loads the pure files with vm or require.
+                   UI smoke/regression tests (R..) load ui.js against a fake page object (stub DOM), no browser.
 - docs/prompt-log.md, docs/build-log.md, README.md
 
 ## Screens (7) + extras

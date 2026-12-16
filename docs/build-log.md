@@ -40,3 +40,13 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
   be needed.
 - **Ladder opening balance (Phase 1b decision #2).** `buildLadder` defaults to 0; the UI passes the dataset's
   `usdBalances` as `openingBalances` until Prompt 4 replaces them with Open Banking balances.
+- **Forwards maturing after the last receipt need a timing component in the bridge (Phase 3 review).** `settle`
+  converts surplus USD on the day it arrives and does not hold USD for a later delivery. A new hedge on the Day-82 rule
+  (latest receipt Day 75 + 7-day buffer) would deliver USD that arrived on Day 75, so settlement reports a Day-82
+  shortfall. Supporting it needs: carrying USD between days, a Day-82 benchmark, and a "timing" component in the
+  variance bridge (USD valued at the receipt-day benchmark but delivered at the forward value-day benchmark). Until
+  then, new hedges are not imported from the forward-confirmation sample (it is validation-only).
+- **Single-group numbers like "100.000" are ambiguous (Phase 3 review).** `parseAmount` reads "1.259.500.000" (two or
+  more dot groups) as Vietnamese thousands, but a single group such as "100.000" is treated as a decimal (100.0), not
+  as 100,000. ERP exports should use "100,000" or "100000"; an ambiguous value in a USD amount column can pass type
+  checks with the wrong magnitude, so totals checks (invoice total) are the safety net.

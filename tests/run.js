@@ -9,7 +9,7 @@ var crypto = require('crypto'); // Node built-in, used only to cross-check our p
 var ROOT = path.join(__dirname, '..');
 var ctx = vm.createContext({});
 var loadErrors = [];
-['js/data.js', 'js/engine.js'].forEach(function (f) {
+['js/data.js', 'js/engine.js', 'js/import.js'].forEach(function (f) {
   var p = path.join(ROOT, f);
   try {
     vm.runInContext(fs.readFileSync(p, 'utf8'), ctx, { filename: p });
@@ -19,6 +19,7 @@ var loadErrors = [];
 });
 var E = ctx.FXEngine;
 var D = ctx.FXData;
+var I = ctx.FXImport;
 
 var passed = 0, failed = 0, failures = [];
 function test(id, name, fn) {
@@ -507,12 +508,14 @@ test('K06', 'parse user input: VND millions -> integer VND; USD and rates; blank
 // ---------------------------------------------------------------- Path B = swap requested, not yet confirmed
 console.log('Path decision states');
 function exOf(a, type) { return a.exceptions.filter(function (e) { return e.type === type; })[0]; }
-test('B01', 'Path B chosen, no swap confirmation: mismatch + shortfall AWAITING_BANK_CONFIRMATION (MEDIUM, still open); projected 2,549.4m pending', function () {
+test('B01', 'Path B chosen, no swap confirmation: both AWAITING_BANK_CONFIRMATION (still open); mismatch MEDIUM, shortfall stays HIGH; projected 2,549.4m pending', function () {
   var a = E.analyse(ds('REF-DELAY'), { choice: 'B' });
   ['MATURITY_MISMATCH', 'LIQUIDITY_SHORTFALL'].forEach(function (t) {
-    eq(exOf(a, t).status, 'AWAITING_BANK_CONFIRMATION', t + ' status'); eq(exOf(a, t).severity, 'MEDIUM', t + ' severity');
+    eq(exOf(a, t).status, 'AWAITING_BANK_CONFIRMATION', t + ' status');
   });
-  eq(a.kpis.openExceptions, 2, 'still open'); eq(a.kpis.highExceptions, 0, 'no HIGH');
+  eq(exOf(a, 'MATURITY_MISMATCH').severity, 'MEDIUM', 'mismatch severity');
+  eq(exOf(a, 'LIQUIDITY_SHORTFALL').severity, 'HIGH', 'shortfall severity: cash gap is real until the bank confirms');
+  eq(a.kpis.openExceptions, 2, 'still open'); eq(a.kpis.highExceptions, 1, 'shortfall HIGH');
   eq(a.kpis.outcomeVnd, 2549400000, 'projected'); eq(a.kpis.outcomeKind, 'PROJECTED'); eq(a.kpis.pendingBankConfirmation, true);
 });
 test('B02', 'Path A chosen: mismatch + shortfall RESOLVED (HIGH kept), 0 open, not pending', function () {
@@ -544,9 +547,10 @@ function uiHarness(store) {
   c.window = c;
   c.localStorage = { getItem: function (k) { return store[k] || null; }, setItem: function (k, v) { store[k] = v; } };
   c.confirm = function () { return true; };
+  c.DOMParser = MiniDOMParser; // browsers have DOMParser; Node needs the stand-in
   c.document = { getElementById: el, addEventListener: function (t, f) { listeners[t] = f; } };
   vm.createContext(c);
-  ['js/data.js', 'js/engine.js', 'js/ui.js'].forEach(function (f) {
+  ['js/data.js', 'js/engine.js', 'js/import.js', 'js/ui.js'].forEach(function (f) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, f), 'utf8'), c, { filename: f });
   });
   return {
@@ -590,6 +594,292 @@ test('R02', 'UI: Path B shows "Projected VND 2,549.4m – Path B, pending bank c
   ok(u.el('main').innerHTML.indexOf('Explained VND 2,549.4m · residual 0.0m') >= 0, 'waterfall total label');
   u.click('nav', { 'data-screen': 'audit' });
   ok(/Day 45 · 15 Aug 2026 · \d\d:\d\d local/.test(u.el('main').innerHTML), 'audit decision stamp');
+});
+
+// ---------------------------------------------------------------- Import & mapping (js/import.js)
+console.log('Import & mapping');
+// Minimal DOMParser stand-in for Node (the browser uses the real DOMParser). Produces DOM-like nodes with
+// localName, children, textContent, getAttribute and a document with documentElement/getElementsByTagName.
+function MiniDOMParser() {}
+MiniDOMParser.prototype.parseFromString = function (xml) {
+  function unesc(t) {
+    return t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  }
+  function mk(name, attrStr) {
+    var n = { nodeName: name, localName: name.split(':').pop(), children: [], _text: '', _attrs: {} };
+    (attrStr || '').replace(/([\w:.-]+)\s*=\s*("([^"]*)"|'([^']*)')/g, function (_, k, __, a, b) { n._attrs[k] = unesc(a != null ? a : b); });
+    n.getAttribute = function (k) { return k in n._attrs ? n._attrs[k] : null; };
+    Object.defineProperty(n, 'textContent', { get: function () { return n._text + n.children.map(function (c) { return c.textContent; }).join(''); } });
+    return n;
+  }
+  var re = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>|<\/([\w:.-]+)\s*>|<([\w:.-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)|(<)/g;
+  var stack = [], root = null, m, bad = false;
+  while ((m = re.exec(xml))) {
+    if (m[7]) { bad = true; break; }
+    if (m[1] != null) { if (stack.length) stack[stack.length - 1]._text += m[1]; }
+    else if (m[2]) { var top = stack.pop(); if (!top || top.nodeName !== m[2]) { bad = true; break; } }
+    else if (m[3]) {
+      var n = mk(m[3], m[4]);
+      if (stack.length) stack[stack.length - 1].children.push(n); else if (!root) root = n; else { bad = true; break; }
+      if (!m[5]) stack.push(n);
+    } else if (m[6] != null) { if (stack.length) stack[stack.length - 1]._text += unesc(m[6]); else if (m[6].trim()) { bad = true; break; } }
+  }
+  if (stack.length || !root) bad = true;
+  return {
+    documentElement: bad ? null : root,
+    getElementsByTagName: function (t) { return t === 'parsererror' && bad ? [{}] : []; }
+  };
+};
+function camtSample(key) { return D.samples.camt053[key || 'REF-POSTING']; }
+function camt(xml) { return I.parseCamt053(xml || camtSample(), MiniDOMParser); }
+function importStatement(d, key) {
+  var p = camt(camtSample(key));
+  var v = I.validate('bankEntry', p.records, I.withStatements(I.contextFor(d, 'bankEntry', { banks: D.BANKS }), p.statements));
+  return { p: p, v: v, r: I.importBankStatement(d, p, v) };
+}
+function erpParsed(csv) { return I.parseCsv(csv || D.samples.erpCsv); }
+function colOf(sugg, header) { return sugg.columns.filter(function (c) { return c.header === header; })[0]; }
+function erpValidate(d, csv) {
+  var p = erpParsed(csv), sg = I.suggestMapping(p, 'erp');
+  var recs = I.applyMapping(p, sg.columns.map(function (c) { return c.field; }));
+  return I.validate('erp', recs, I.contextFor(d, 'erp', { banks: D.BANKS }));
+}
+
+test('I01', 'parseCsv: sample ERP CSV -> 10 headers, 3 rows, quoted "50,000" kept as one field, line numbers 2-4', function () {
+  var p = erpParsed();
+  eq(p.ok, true); eq(p.headers.length, 10, 'headers'); eq(p.rows.length, 3, 'rows');
+  eq(p.rows[0][4], '50,000', 'quoted value'); eq(JSON.stringify(p.lineNos), '[2,3,4]');
+  var q = I.parseCsv('﻿a;b\r\n1;"x;y"\r\n\r\n2;z\r\n');
+  eq(q.delimiter, ';'); eq(q.rows.length, 2, 'blank line skipped'); eq(q.rows[0][1], 'x;y', 'quoted delimiter'); eq(q.headers[0], 'a', 'BOM stripped');
+});
+test('I02', 'normaliseName strips accents (incl. đ), case and punctuation', function () {
+  eq(I.normaliseName('Ngày đến hạn'), 'ngay den han'); eq(I.normaliseName('Tổng giá trị HĐ'), 'tong gia tri hd');
+  eq(I.normaliseName('Đơn vị'), 'don vi'); eq(I.normaliseName('  Inv. number '), 'inv number');
+});
+test('I03', 'mapping: every sample header -> expected field with confidence > 0.7', function () {
+  var sg = I.suggestMapping(erpParsed(), 'erp');
+  var expect = { 'So HD': 'id', 'Loai CN': 'direction', 'KH': 'counterparty', 'Ngay den han': 'dueDate', 'Gia tri USD': 'amount',
+    'Tiền tệ': 'currency', 'Tỷ giá KH': 'budgetRate', 'Đơn vị': 'entity', 'Tổng giá trị HĐ': 'invoiceTotal' };
+  Object.keys(expect).forEach(function (h) {
+    var c = colOf(sg, h);
+    ok(c, 'column ' + h); eq(c.field, expect[h], h + ' field');
+    ok(c.confidence > 0.7, h + ' confidence ' + c.confidence);
+  });
+  eq(sg.missingRequired.length, 0, 'all required fields mapped');
+});
+test('I04', 'mapping: unrelated header gets no confident match ("Ghi chú" notes, "Mau sac" colour)', function () {
+  var c = colOf(I.suggestMapping(erpParsed(), 'erp'), 'Ghi chú');
+  eq(c.field, null, 'Ghi chú not mapped'); ok(c.confidence < I.CONFIDENT, 'low confidence ' + c.confidence);
+  var p = I.parseCsv('So HD,Mau sac\nINV-009,Do\nINV-010,Xanh\n');
+  var m = colOf(I.suggestMapping(p, 'erp'), 'Mau sac');
+  eq(m.field, null); ok(m.confidence < I.CONFIDENT, 'Mau sac ' + m.confidence);
+});
+test('I05', 'mapping: English / abbreviated headers map by similarity + type sniffing', function () {
+  var p = I.parseCsv('Inv. number,Customer,Due Date,Amount USD,Ccy\nINV-100,SYN-BUYER-05,2026-09-01,"12,000",USD\n');
+  var sg = I.suggestMapping(p, 'erp');
+  eq(colOf(sg, 'Inv. number').field, 'id'); ok(colOf(sg, 'Inv. number').confidence >= I.CONFIDENT, 'fuzzy id confident');
+  eq(colOf(sg, 'Customer').field, 'counterparty'); eq(colOf(sg, 'Due Date').field, 'dueDate');
+  eq(colOf(sg, 'Amount USD').field, 'amount'); eq(colOf(sg, 'Ccy').field, 'currency');
+  ok(sg.missingRequired.indexOf('budgetRate') >= 0 && sg.missingRequired.indexOf('entity') >= 0, 'missing required listed');
+});
+test('I06', 'type parsing: amounts (US and VN formats), dates (dd/mm/yyyy, ISO) -> synthetic day', function () {
+  eq(I.parseAmount('50,000'), 50000); eq(I.parseAmount('1.259.500.000'), 1259500000); eq(I.parseAmount('50000.00'), 50000);
+  eq(I.parseAmount('24,652.8'), 24652.8); eq(I.parseAmount('abc'), null); eq(I.parseAmount(''), null); eq(I.parseAmount(60000), 60000);
+  eq(I.parseDate('30/08/2026').day, 60); eq(I.parseDate('2026-09-14').day, 75); eq(I.parseDate('2026-09-15T09:00:00+07:00').day, 76);
+  eq(I.parseDate('31/02/2026'), null, 'impossible date'); eq(I.parseDate('soon'), null);
+});
+test('I07', 'sample ERP: 2 valid rows, 1 deliberate error caught (row 4, currency "UDS"); valid total USD 100,000', function () {
+  var v = erpValidate(ds('REF-DELAY'));
+  eq(v.summary.total, 3); eq(v.summary.valid, 2); eq(v.summary.invalid, 1);
+  var bad = v.rows.filter(function (r) { return r.status === 'INVALID'; })[0];
+  eq(bad.rowNo, 4, 'row'); eq(bad.errors[0].code, 'CURRENCY_NOT_SUPPORTED'); ok(/UDS/.test(bad.errors[0].message), 'message names UDS');
+  eq(v.summary.totals.usd, 100000, 'valid USD total');
+});
+test('I08', 'validation layer: missing field, type error, entity, duplicate in file, invoice total mismatch', function () {
+  var h = 'So HD,Loai CN,KH,Ngay den han,Gia tri USD,Tiền tệ,Tỷ giá KH,Đơn vị,Tổng giá trị HĐ\n';
+  var csv = h +
+    'INV-201,AR,SYN-BUYER-03,01/10/2026,"40,000",USD,"25,600",SYN-GARMENT,"120,000"\n' +   // line 2: total mismatch (40+40 != 120)
+    'INV-201,AR,SYN-BUYER-03,15/10/2026,"40,000",USD,"25,600",SYN-GARMENT,"120,000"\n' +   // line 3: total mismatch
+    'INV-202,AR,,01/10/2026,abc,USD,"25,600",OTHER-CO,\n' +                                // line 4: missing KH, type error, entity
+    'INV-203,AR,SYN-BUYER-04,01/10/2026,"5,000",USD,"25,600",SYN-GARMENT,\n' +            // line 5: ok
+    'INV-203,AR,SYN-BUYER-04,01/10/2026,"5,000",USD,"25,600",SYN-GARMENT,\n';             // line 6: duplicate of line 5
+  var v = erpValidate(ds('REF-DELAY'), csv);
+  function codesAt(line) { return v.rows.filter(function (r) { return r.rowNo === line; })[0].errors.map(function (e) { return e.code; }); }
+  ok(codesAt(2).indexOf('TOTAL_MISMATCH') >= 0 && codesAt(3).indexOf('TOTAL_MISMATCH') >= 0, 'totals');
+  ok(codesAt(4).indexOf('MISSING_FIELD') >= 0, 'missing'); ok(codesAt(4).indexOf('TYPE_ERROR') >= 0, 'type');
+  ok(codesAt(4).indexOf('ENTITY_MISMATCH') >= 0, 'entity');
+  eq(codesAt(5).length, 0, 'first copy valid'); ok(codesAt(6).indexOf('DUPLICATE_IN_FILE') >= 0, 'duplicate');
+  eq(v.summary.valid, 1);
+});
+test('I09', 'ERP import into REF0 records schedule change CHG-001 (Day 60 100,000 -> 50,000 + Day 75 50,000) and recalculates; REF-DELAY unchanged', function () {
+  var r = I.importErp(ds('REF0'), erpValidate(ds('REF0')), { timestamp: D.ts(45, '11:00'), source: 'sample.csv', recordedBy: 'Treasury accountant' });
+  eq(r.changes.length, 1, 'one change'); eq(r.changes[0].id, 'CHG-001');
+  eq(JSON.stringify(r.changes[0].before.map(function (s) { return [s.day, s.usd]; })), '[[60,100000]]');
+  eq(JSON.stringify(r.changes[0].after.map(function (s) { return [s.day, s.usd]; })), '[[60,50000],[75,50000]]');
+  eq(r.rejected, 1, 'rejected row counted');
+  var a = E.analyse(r.data, {});
+  eq(find(a.exceptions, 'MATURITY_MISMATCH')[0].usd, 10000, 'mismatch'); eq(a.kpis.minBalanceUsd, -10000, 'shortfall');
+  eq(E.analyse(r.data, { choice: 'A' }).kpis.outcomeVnd, 2548000000, 'Path A outcome');
+  eq(E.analyse(ds('REF0'), {}).kpis.outcomeVnd, 2552200000, 'source dataset untouched');
+  var r2 = I.importErp(ds('REF-DELAY'), erpValidate(ds('REF-DELAY')), { timestamp: D.ts(45, '11:00'), source: 'sample.csv' });
+  eq(r2.changes.length, 0); eq(JSON.stringify(r2.unchanged), '["INV-001"]');
+});
+test('I10', 'forward JSON sample is validation-only: FWD-001 ALREADY_RECORDED, FWD-003 TENOR_TOO_SHORT (2 days), FWD-004 MISSING_SIGNATORY; nothing valid', function () {
+  var p = I.parseForwardsJson(D.samples.forwardsJson);
+  eq(p.ok, true); eq(p.records.length, 3);
+  var v = I.validate('forward', p.records, I.contextFor(ds('REF-DELAY'), 'forward', { banks: D.BANKS }));
+  function cs(i) { return JSON.stringify(v.rows[i].errors.map(function (e) { return e.code; })); }
+  eq(v.rows[0].status, 'SKIP'); eq(v.rows[0].warnings[0].code, 'ALREADY_RECORDED');
+  eq(v.rows[1].raw.id, 'FWD-003'); eq(v.rows[1].status, 'INVALID'); eq(cs(1), '["TENOR_TOO_SHORT"]');
+  eq(v.rows[2].raw.id, 'FWD-004'); eq(v.rows[2].status, 'INVALID'); eq(cs(2), '["MISSING_SIGNATORY"]');
+  eq(v.summary.valid, 0); eq(v.summary.skipped, 1); eq(v.summary.invalid, 2);
+});
+test('I11', 'forward validation codes: TENOR_TOO_SHORT, TENOR_TOO_LONG, MISSING_SIGNATORY, UNKNOWN_BANK, DUPLICATE_ID (different terms)', function () {
+  var base = { id: 'FWD-009', entity: 'SYN-GARMENT', bank: 'SIM-BANK-A', side: 'SELL', usd: 10000, rate: 25500,
+    tradeDate: '2026-08-15', valueDate: '2026-08-17', obligationId: 'INV-001', authorisedSignatory: '' };
+  var recs = [base, { id: 'FWD-001', entity: 'SYN-GARMENT', bank: 'SIM-BANK-A', side: 'SELL', usd: 60000, rate: 25750,
+    tradeDate: '2026-07-01', valueDate: '2026-08-30', obligationId: 'INV-001', authorisedSignatory: 'x' },
+    { id: 'FWD-010', entity: 'SYN-GARMENT', bank: 'REAL-BANK', side: 'SELL', usd: 10000, rate: 25500,
+    tradeDate: '2026-08-15', valueDate: '2027-08-16', obligationId: 'INV-001', authorisedSignatory: 'x' }];
+  var v = I.validate('forward', recs, I.contextFor(ds('REF-DELAY'), 'forward', { banks: D.BANKS }));
+  var c0 = v.rows[0].errors.map(function (e) { return e.code; });
+  ok(c0.indexOf('TENOR_TOO_SHORT') >= 0, 'tenor'); ok(c0.indexOf('MISSING_SIGNATORY') >= 0, 'signatory');
+  ok(v.rows[1].errors.some(function (e) { return e.code === 'DUPLICATE_ID'; }), 'different terms');
+  ok(v.rows[2].errors.some(function (e) { return e.code === 'UNKNOWN_BANK'; }), 'bank');
+  ok(v.rows[2].errors.some(function (e) { return e.code === 'TENOR_TOO_LONG'; }), '366 days');
+});
+test('I12', 'importing the forward sample adds nothing: cover stays 60.0%, unhedged USD 40,000', function () {
+  var d = ds('REF-DELAY'), p = I.parseForwardsJson(D.samples.forwardsJson);
+  var r = I.importForwards(d, I.validate('forward', p.records, I.contextFor(d, 'forward', { banks: D.BANKS })));
+  eq(r.added.length, 0); eq(r.data.forwards.length, 1); eq(r.skipped, 1); eq(r.rejected, 2);
+  var x = E.buildExposure(r.data); eq(x.coverPct, 60); eq(x.residualUsd, 40000);
+});
+test('I13', 'camt.053 parser: 4 statements, 9 entries; SIM-BANK-B VND statement read correctly', function () {
+  var p = camt();
+  eq(p.ok, true, p.error); eq(p.messageId, 'SIM-CAMT053-20260915-001'); eq(p.statements.length, 4); eq(p.records.length, 9);
+  var s = p.statements[3];
+  eq(s.account, 'SIMB-VND-0001'); eq(s.currency, 'VND'); eq(s.bank, 'SIM-BANK-B'); eq(s.owner, 'SYN-GARMENT');
+  eq(s.openingBalance, 2000000000); eq(s.closingBalance, 3258500000); eq(s.entries.length, 2);
+  var e = s.entries[0];
+  eq(e.amount, '1259500000.00'); eq(e.currency, 'VND'); eq(e.creditDebit, 'CRDT'); eq(e.bookingDate, '2026-09-14'); eq(e.valueDate, '2026-09-14');
+  eq(e.reference, 'CONV-D75'); eq(e.entryRef, 'SIMB-20260914-0003'); eq(e.description, 'USD conversion 50,000 at 25,200');
+  eq(s.entries[1].creditDebit, 'DBIT'); eq(s.entries[1].description, 'FX conversion fee');
+});
+test('I14', 'camt.053 validation: sample all valid; tampered closing balance -> TOTAL_MISMATCH; wrong entry currency; wrong owner', function () {
+  var ctx = I.contextFor(ds('REF-DELAY'), 'bankEntry', { banks: D.BANKS });
+  var p = camt(); var v = I.validate('bankEntry', p.records, I.withStatements(ctx, p.statements));
+  eq(v.summary.valid, 9, JSON.stringify(v.errors));
+  var p2 = camt(camtSample().replace('<Amt Ccy="VND">3258500000.00</Amt>', '<Amt Ccy="VND">3258000000.00</Amt>'));
+  var v2 = I.validate('bankEntry', p2.records, I.withStatements(ctx, p2.statements));
+  eq(v2.summary.invalid, 2, 'both entries of the statement'); ok(v2.rows.some(function (r) { return r.errors.some(function (e) { return e.code === 'TOTAL_MISMATCH'; }); }));
+  var p3 = camt(camtSample().replace('<Amt Ccy="VND">1000000.00</Amt>', '<Amt Ccy="USD">1000000.00</Amt>'));
+  var v3 = I.validate('bankEntry', p3.records, I.withStatements(ctx, p3.statements));
+  ok(v3.errors.some(function (e) { return e.code === 'CURRENCY_MISMATCH'; }), 'currency');
+  var p4 = camt(camtSample().replace('<Nm>SYN-GARMENT</Nm>', '<Nm>OTHER-CO</Nm>'));
+  var v4 = I.validate('bankEntry', p4.records, I.withStatements(ctx, p4.statements));
+  ok(v4.errors.some(function (e) { return e.code === 'ENTITY_MISMATCH'; }), 'entity');
+});
+test('I15', 'statement sample for Path A into REF-DELAY + Path A: reconciles cleanly – actual 2,548.0m, residual 0.0, no posting/fee exceptions; as of Day 76', function () {
+  var x = importStatement(ds('REF-DELAY'), 'A');
+  eq(x.v.summary.valid, x.v.summary.total, JSON.stringify(x.v.errors));
+  eq(x.r.added.length, 6, 'postings'); eq(x.r.data.asOf.day, 76, 'as of');
+  var conv = x.r.data.postings.filter(function (p) { return p.ref === 'CONV-D75'; })[0];
+  eq(conv.bank, 'SIM-BANK-B'); eq(conv.usd, -50000); eq(conv.vnd, 1260000000); eq(conv.kind, 'FX'); eq(conv.day, 75);
+  var fee = x.r.data.postings.filter(function (p) { return p.ref === 'FEE-D75'; })[0];
+  eq(fee.kind, 'CHARGE'); eq(fee.vnd, -1000000); ok(!/fx|conversion/i.test(fee.description), 'not an FX fee label');
+  var a = E.analyse(x.r.data, { choice: 'A' });
+  eq(a.kpis.outcomeKind, 'ACTUAL'); eq(a.kpis.outcomeVnd, 2548000000); eq(a.bridge.residualVnd, 0);
+  ok(a.settlement.postingChecks.every(function (c) { return c.status === 'MATCHED'; }), 'all matched');
+  eq(find(a.exceptions, 'POSTING_DIFFERENCE').length, 0); eq(find(a.exceptions, 'FEE_REVIEW').length, 0);
+});
+test('I15B', 'statement sample for Path B into REF-DELAY + Path B: swap legs, transfer B->A, 40,000 converted at 25,200 – actual 2,549.4m, residual 0.0', function () {
+  var x = importStatement(ds('REF-DELAY'), 'B');
+  eq(x.v.summary.valid, x.v.summary.total, JSON.stringify(x.v.errors));
+  function post(ref, bank) { return x.r.data.postings.filter(function (p) { return p.ref === ref && (!bank || p.bank === bank); })[0]; }
+  eq(post('SWAP-NEAR-D60').usd, 10000); eq(post('SWAP-NEAR-D60').vnd, -253000000);
+  eq(post('SWAP-FAR-D75').usd, -10000); eq(post('SWAP-FAR-D75').vnd, 253400000); eq(post('SWAP-FAR-D75').bank, 'SIM-BANK-A');
+  eq(post('CONV-D75').usd, -40000); eq(post('CONV-D75').vnd, 1008000000);
+  eq(post('TRF-D75', 'SIM-BANK-B').kind, 'TRANSFER'); eq(post('TRF-D75', 'SIM-BANK-A').kind, 'TRANSFER');
+  var a = E.analyse(x.r.data, { choice: 'B' });
+  eq(a.kpis.outcomeVnd, 2549400000); eq(a.bridge.residualVnd, 0); eq(a.bridge.components.swap, 900000);
+  ok(a.settlement.postingChecks.every(function (c) { return c.status === 'MATCHED'; }), 'all matched');
+  eq(a.settlement.unmatchedPostings.length, 0);
+  eq(find(a.exceptions, 'POSTING_DIFFERENCE').length, 0); eq(find(a.exceptions, 'FEE_REVIEW').length, 0);
+});
+test('I15C', 'statement sample for REF0 (no delay) reconciles: 40,000 converted at 25,280 – actual 2,552.2m, residual 0.0', function () {
+  var x = importStatement(ds('REF0'), 'NONE');
+  eq(x.v.summary.valid, x.v.summary.total, JSON.stringify(x.v.errors));
+  var a = E.analyse(x.r.data, {});
+  eq(a.kpis.outcomeVnd, 2552200000); eq(a.bridge.residualVnd, 0);
+});
+test('I15D', 'which statement sample: REF-DELAY needs a chosen path; REF0 -> NONE; REF-POSTING keeps its own (posting-error) statement', function () {
+  eq(D.statementSampleKey(ds('REF-DELAY'), E.resolvePath(ds('REF-DELAY'), null)), null);
+  eq(D.statementSampleKey(ds('REF-DELAY'), E.resolvePath(ds('REF-DELAY'), 'A')), 'A');
+  eq(D.statementSampleKey(ds('REF-DELAY'), E.resolvePath(ds('REF-DELAY'), 'B')), 'B');
+  eq(D.statementSampleKey(ds('REF0'), E.resolvePath(ds('REF0'), null)), 'NONE');
+  eq(D.statementSampleKey(ds('REF-POSTING'), E.resolvePath(ds('REF-POSTING'), null)), 'REF-POSTING');
+  ok(D.samples.camt053['REF-POSTING'].indexOf('1259500000.00') >= 0 && D.samples.camt053.A.indexOf('1259500000.00') < 0, 'posting error only in REF-POSTING');
+  ok(D.samples.camt053.A.indexOf('FX conversion fee') < 0 && D.samples.camt053.B.indexOf('FX conversion fee') < 0, 'FX fee label only in REF-POSTING');
+});
+test('I16', 'bank statement into REF-POSTING: every entry ALREADY_RECORDED, nothing added', function () {
+  var d = ds('REF-POSTING'), p = camt();
+  var v = I.validate('bankEntry', p.records, I.withStatements(I.contextFor(d, 'bankEntry', { banks: D.BANKS }), p.statements));
+  eq(v.summary.skipped, 9); eq(v.summary.valid, 0);
+  eq(I.importBankStatement(d, p, v).added.length, 0);
+});
+test('I17', 'approved mapping is reused: headerSignature + saved mapping -> source "saved"', function () {
+  var p = erpParsed(), sg = I.suggestMapping(p, 'erp');
+  var saved = I.mappingToSaved(p.headers, sg.columns.map(function (c) { return c.field; }));
+  var sg2 = I.suggestMapping(p, 'erp', saved);
+  eq(colOf(sg2, 'KH').source, 'saved'); eq(colOf(sg2, 'KH').field, 'counterparty'); eq(colOf(sg2, 'Ghi chú').field, null);
+  eq(I.headerSignature(p.headers), I.headerSignature(p.headers.slice()), 'stable signature');
+});
+test('I18', 'bad input returns an error, never throws: malformed XML, malformed JSON, empty CSV', function () {
+  var x = camt('<Document><BkToCstmrStmt></Document>'); eq(x.ok, false); ok(x.error.length > 0);
+  var j = I.parseForwardsJson('{bad'); eq(j.ok, false);
+  var c = I.parseCsv('   '); eq(c.ok, false);
+});
+test('R03', 'UI: Import screen – load sample ERP into REF0, error row shown, approve, import -> audit entry + Day-60 shortfall on dashboard', function () {
+  var store = {}, u = uiHarness(store);
+  u.change('sel-dataset', 'REF0'); u.click('nav', { 'data-screen': 'import' });
+  u.click('load-sample', { 'data-kind': 'erp' });
+  var html = u.el('main').innerHTML;
+  ok(/AI-assisted mapping \(heuristic, human-approved\)/.test(html), 'label');
+  ok(!/data-action="do-import"/.test(html), 'no import before approval');
+  u.click('approve-mapping');
+  html = u.el('main').innerHTML;
+  ok(/CURRENCY_NOT_SUPPORTED/.test(html) && /UDS/.test(html), 'deliberate error shown');
+  u.click('do-import');
+  var st = u.state(); var log = st.ds.REF0.audit;
+  ok(log.some(function (x) { return x.action === 'IMPORT_ERP_CSV'; }), 'audit import');
+  ok(log.some(function (x) { return x.action === 'MAPPING_APPROVED'; }), 'audit mapping');
+  eq(st.ds.REF0.data.obligations[0].schedule.length, 2, 'schedule replaced');
+  u.click('nav', { 'data-screen': 'dashboard' });
+  ok(u.el('main').innerHTML.indexOf('Shortfall USD -10,000') >= 0, 'recalculated');
+  u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'erp' });
+  ok(/saved/i.test(u.el('main').innerHTML) && /data-action="do-import"/.test(u.el('main').innerHTML), 'remembered mapping, import available');
+});
+
+test('R04', 'UI: bank statement needs a chosen path; after CFO chooses Path B the Path B statement reconciles (2,549.4m, residual 0.0m)', function () {
+  var u = uiHarness({});
+  u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'camt' });
+  var html = u.el('main').innerHTML;
+  ok(html.indexOf('Choose a path before loading Day 60–75 statements') >= 0, 'message'); ok(!/data-action="do-import"/.test(html), 'no import');
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': 'B' });
+  u.change('sel-role', 'ACCOUNTANT'); u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'camt' });
+  ok(/data-action="do-import"/.test(u.el('main').innerHTML), 'import available'); u.click('do-import');
+  u.click('nav', { 'data-screen': 'settlement' });
+  ok(u.el('main').innerHTML.indexOf('Explained VND 2,549.4m · residual 0.0m') >= 0, 'reconciles');
+  ok(u.el('main').innerHTML.indexOf('Bank postings') >= 0, 'bank postings used');
+});
+test('R05', 'UI: Reset demo also clears saved mappings', function () {
+  var u = uiHarness({});
+  u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'erp' }); u.click('approve-mapping');
+  ok(Object.keys(u.state().mappings || {}).length === 1, 'saved');
+  u.click('reset');
+  eq(Object.keys(u.state().mappings || {}).length, 0, 'cleared');
+  u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'erp' });
+  ok(/NEEDS APPROVAL/.test(u.el('main').innerHTML), 'needs approval again');
 });
 
 // ---------------------------------------------------------------- formatting

@@ -181,3 +181,16 @@ tr.row-diff td { background: var(--high-soft); }
 .badge.AWAITING_BANK_CONFIRMATION { background: var(--medium-soft); color: var(--medium); }
 .sent-label { align-self: center; color: var(--accent); font-weight: 600; font-size: 13px; }
 .wf-summary { font-weight: 700; margin: 4px 0 8px; }
+
+/* ---------- import & mapping */
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.card.source.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.filebtn { position: relative; overflow: hidden; display: inline-block; }
+.filebtn input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.conf { width: 90px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
+.conf-bar { height: 100%; }
+.conf-bar.ok { background: var(--ok); }
+.conf-bar.warn { background: #f0a020; }
+.err { color: var(--high); }
+.warn-msg { color: var(--medium); }
+td select { font: inherit; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; }
