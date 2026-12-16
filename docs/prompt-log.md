@@ -157,4 +157,167 @@ mappings. 4. Known limitations … STOP."
 - `docs/build-log.md`: two known limitations.
 - Result: 91 passed, 0 failed, 91 total.
 
-**What I changed:** ____
+**What I changed:** Re-ran the four statement samples and checked each total against my hand calculations (2,548.0m, 2,549.4m, 2,552.2m, residual 0). Kept the AI's added bank-to-bank transfer because the statement balance check showed the swap far leg would otherwise overdraw SIM-BANK-A. Decided that a matched statement must not close the swap case without a validated confirmation, since checking postings against confirmations is FXShield's core control, and asked for one set of error codes across import and engine.
+
+## 2026-12-16 – Prompt 4: Bank connections (Open API, simulated) and the bank platform (bank-portal.html)
+
+**My prompt (short):**
+- Decisions:
+  - A matched statement must not close Path B: raise SWAP_POSTED_WITHOUT_CONFIRMATION and show "Bank-recorded VND
+    2,549.4m – swap confirmation missing".
+  - Keep TRF-D75.
+  - One set of codes: TENOR_TOO_SHORT/LONG and MISSING_SIGNATORY.
+  - The feed is path-aware and de-duplicated against statements; connected balances replace usdBalances.
+  - Portal confirmations must pass validateConfirmation.
+- Boundary: "FXShield reads consented data only, never holds credentials, never sends orders or payments; dealing
+  happens inside the bank's own channel."
+- Part 1 – screen 4:
+  - SIM-BANK-A/B with status Not connected / Connected / Revoked / Expired.
+  - Consent with Circular 64/2024 basic scopes, expiry Day + 90, "read-only – no payment initiation", Approve / Cancel.
+  - Mocked JSON goes through the same validation layer as file imports.
+  - Balances table, receipt matching, EXPECTED_RECEIPT_MISSING linked to LIQUIDITY_SHORTFALL, posting checks on the
+    feed (REF-POSTING via SIM-BANK-B).
+  - Revoke deletes data and logs CONSENT_REVOKED.
+- Part 2 – bank-portal.html:
+  - Opened by window.open from Path B, the shortfall exception and the Partner bank role.
+  - Hand-off in the URL query.
+  - Different look with a red SIMULATED banner and a "Sign in (simulated)" button only.
+  - Quote and limits, "Confirm deal (simulated)".
+  - Return by postMessage "*", with "Copy confirmation JSON" / "Paste confirmation" as the fallback.
+  - Validation, re-link USD 10,000 to Day 75, audit log; a second import gives DUPLICATE_ID.
+- Tests first. STOP with the checklist, including what to do if the pop-up is blocked.
+
+**What Claude produced:**
+- Tests first:
+  - V02 and V04 now expect MISSING_SIGNATORY and TENOR_TOO_SHORT/LONG.
+  - B03 now expects the shortfall to disappear once the swap is confirmed (USD re-linked to Day 75).
+  - New tests: C01–C06 (swap confirmation, SWAP_POSTED_WITHOUT_CONFIRMATION, confirmed swap terms in settlement and the
+    ladder, receipt matching), OA01–OA13 (consent, mocked API, shared validation, de-duplication, REF-POSTING feed
+    checks, opening balances, revoke, missing receipt + linked shortfall, hand-off, quote, confirmation apply) and
+    R06–R10 (screen 4, Path B portal + postMessage, blocked pop-up + paste, swap-missing label, missing-receipt
+    scenario).
+  - The UI harness gained `window.open` / `message` stubs and loads openapi.js.
+  - Run before code: 83 passed, 32 failed, 115 total.
+- `js/data.js`: statements are now structured records (`STATEMENT_SETS`, `ACCOUNTS`). The camt.053 XML and the API feed
+  are both generated from them; the four XML samples were checked byte-identical before and after.
+- `js/engine.js`:
+  - `validateConfirmation`: aligned codes. Term-change swap checks: DATES_INVALID, RATE_IMPLAUSIBLE (outside
+    1,000–100,000 or a far/near gap above 2%), tenor, DUPLICATE_ID against forwards and swaps, cap = mismatch,
+    DOES_NOT_CLOSE_MISMATCH warning.
+  - Settlement uses the confirmed swap's terms; the ladder includes confirmed swap legs.
+  - New `receiptMatches` and `observedThroughDay`.
+  - New exceptions EXPECTED_RECEIPT_MISSING (with linked LIQUIDITY_SHORTFALL) and SWAP_POSTED_WITHOUT_CONFIRMATION;
+    new `kpis.swapConfirmationMissing`.
+  - Opening balances come from connected feeds.
+- `js/import.js`: `apiAccount` and `rateQuote` schemas (a balance of 0 is accepted). `camtToPostings` takes an id
+  prefix and source. Statement import records `statementObserved`, `statementAsOf` and `baseAsOf`.
+- `js/openapi.js` (new, pure):
+  - Consent: scopes, request, approve, status.
+  - `mockApiResponse` (path-aware, plus the labelled missing-receipt test scenario), `validateFeed` (the FXImport
+    layer), `applyFeed` (de-duplicated postings, balances, quotes, as-of), `revokeBank`, `balances`,
+    `feedPostingChecks`.
+  - Hand-off: `handoffPayload`, `buildHandoffUrl`, `parseHandoff`. Bank platform: `indicativeRate`, `portalLimits`,
+    `checkDeal`, `createConfirmation`.
+  - Confirmations: `parseConfirmationPayload`, `applyConfirmation` (PATH_CONFLICT if the CFO chose Path A).
+- `js/ui.js`:
+  - Screen 4: banks table, consent card, feed scenario, balances, receivable matching, posting checks on the feed,
+    quotes, bank-platform card with the paste box.
+  - Portal opened from Path B, the shortfall exception and the Partner bank role.
+  - Pop-up-blocked notice with a link.
+  - Message listener (sender window check + validation).
+  - Audit entries: CONSENT_GRANTED/CANCELLED/REVOKED, OPEN_API_FEED_RECEIVED, BANK_PLATFORM_OPENED,
+    CONFIRMATION_RECEIVED/REJECTED, MISMATCH_CLEARED.
+- `bank-portal.html` (new): separate look, red banner, sign-in button only, deal ticket with limits and an indicative
+  quote, "Confirm deal (simulated)", postMessage to the opener, "Copy confirmation JSON".
+- `index.html`: loads openapi.js. `css/style.css`: new styles.
+- Tests added after the code:
+  - R11: bank-portal.html under a stub DOM.
+  - OA11 extended: no swap request once settled, Path A chosen or already confirmed. This failed before the fix.
+- `docs/build-log.md`: Prompt 4 known limitations.
+- Result: 116 passed, 0 failed, 116 total.
+
+**What I changed:** Tested the bank hand-off by hand from file:// in Chrome and Edge: the confirmation returned by postMessage, a duplicate was rejected, and the fallback worked with pop-ups blocked. Removed the platform's automatic offer of a forward for the remaining USD 40,000, because cover was already within policy and an unprompted hedge offer conflicts with the no-advice boundary. Removed the "Partner bank" role, since no bank employee uses FXShield; the bank is represented only by its own platform, where the company's authorised user signs in and approves the deal. Replaced the paste box with a download-and-import fallback, matching the report's design that firms upload the bank's confirmation when no API link exists.
+
+## 2026-12-16 – Phase 4 review: no forward offer, no bank role, download-and-import fallback
+
+**My prompt (short):**
+1. "Remove the automatic forward offer for the unhedged USD 40,000. bank-portal.html shows only the hand-off request it
+   received; with no request it shows 'No hand-off request – open this platform from FXShield'."
+2. Rename the feed option to "Scenario: customer misses the Day-75 instalment (SIM-BANK-B)".
+3. "Remove the 'Partner bank' role … the bank is represented by bank-portal.html, its own system."
+   - New sign-in text: "Sign in as SYN-GARMENT authorised user (simulated – the real bank would use its own login and
+     OTP)".
+   - Keep the shortfall button for the accountant.
+4. "Remove the paste-confirmation box." New fallback: "Download confirmation (.json)", imported on screen 2 (Forward
+   confirmations) through the same validateConfirmation / swapConfirmed path; audit channel "file". postMessage stays
+   the main path.
+5. Record the manual browser results (Chrome and Edge, Tests 1–3 pass) under "Manual browser checks".
+
+**What Claude produced:**
+- Flagged before coding: CLAUDE.md listed the Partner bank role, so its role-switcher line was updated to match
+  point 3.
+- Tests first:
+  - OA11: no forward hand-off in any state.
+  - OA12/OA13: forward confirmations built from an explicit request.
+  - R07: no Partner bank role; shortfall button for the accountant only.
+  - R08 rewritten: download/import notice, no paste box, file import with channel "file", DUPLICATE_ID, junk JSON;
+    the batch sample still uses the forward schema.
+  - R11: sign-in text, download, the no-hand-off message.
+  - New R12: two roles only; a saved Partner bank role falls back to the accountant; feed label.
+  - The harness gained a FileReader stub and a `file()` helper.
+  - Run before code: 112 passed, 5 failed, 117 total.
+- `js/openapi.js`: `handoffPayload` returns only the term-change swap for an open mismatch, otherwise null. Feed label
+  renamed.
+- `js/ui.js`:
+  - Partner bank role and view removed; an older saved BANK role falls back to the Treasury accountant.
+  - Paste box removed.
+  - Screen 2 Forward confirmations card: a single `simulated: true` confirmation file goes through `handleConfirmation`
+    (channel "file", file name in the audit log); a batch export still goes through the forward schema.
+  - Notices explain the download-and-import fallback.
+  - Bug found by R08: after a file was read the state was not saved, so a recorded confirmation would be lost on
+    reload. Fixed by saving after every file read.
+- `bank-portal.html`: "No hand-off request" page, new sign-in text, "Download confirmation (.json)" replaces "Copy
+  confirmation JSON".
+- `index.html`: Partner bank option removed. `CLAUDE.md`: role-switcher line updated.
+- `docs/build-log.md`: "Manual browser checks" section; the fallback limitation now describes download and import.
+- Result: 117 passed, 0 failed, 117 total.
+
+**What I changed:** What I changed: Simplified the bank hand-off to match how firms work: removed the bank role and the paste box, so the only fallback is downloading the bank's confirmation file and importing it, as the report's design describes. A regression test from this phase caught a real bug: an imported confirmation was not saved and would vanish on reload; it now persists. Re-tested the download-and-import fallback by hand in Chrome and Edge with pop-ups blocked [pass / note any issue], including the duplicate rejection.
+
+## 2026-12-16 – Before Prompt 5 cleanup + Prompt 5: chatbot "Ask FXShield"
+
+**Prompt (short quote):** "Before Prompt 5: remove the unused FORWARD request/confirmation code paths and tests OA12/OA13
+(FXShield only sends term-change swaps). … Prompt 5 – Chatbot 'Ask FXShield'. Offline assistant, no LLM, no API, no
+network. It explains numbers; it never makes or recommends decisions."
+
+**What Claude produced:**
+- Cleanup:
+  - `js/openapi.js`: PRODUCTS is now `['TERM_CHANGE_SWAP']`. `parseHandoff` always requires `near`.
+    `portalLimits`, `checkDeal` and `createConfirmation` handle swaps only. `SHAPE.FORWARD` and the forward branch of
+    `applyConfirmation` are gone.
+  - `bank-portal.html`: forward ticket and wording removed.
+  - `js/ui.js`: forward wording, the platform-forwards list and `isSwapRequest` removed.
+  - Tests: OA12/OA13 removed. Their swap checks moved to the new OA14/OA15, which also check that a FORWARD hand-off
+    or confirmation is now rejected.
+- `docs/build-log.md`: Manual browser checks gained a Test 4 row (download-and-import fallback) for Chrome and Edge,
+  with the result left blank because the prompt did not say pass or fail.
+- Tests first: CH01–CH14 and R13. Run before any chat code: 106 passed, 26 failed, 132 total (11 earlier UI tests
+  also failed because the harness loads the not-yet-written js/chat.js).
+- `js/chat.js` (new, pure FXChat):
+  - Normalisation: lowercase, Vietnamese accents stripped (đ → d), typos fixed by OSA edit distance against the
+    example vocabulary.
+  - Entities: days, exception codes (including fuzzy matches), banks, record ids and glossary terms.
+  - Matching: TF-IDF cosine against 10–12 examples per intent; threshold 0.4.
+  - Guardrails are checked first: hedge, cheaper bank, forecast, decision.
+  - Unknown questions get a fixed reply plus 6 suggestions.
+  - Each answer is built from `FXEngine.analyse` on the current state and returns sources and a linkScreen.
+- `js/ui.js`:
+  - Floating "Ask FXShield" button and drawer with 6 chips, a "Show how I understood this" toggle and a
+    "Go to screen" link; a CFO sees a note instead of a link to a screen they cannot open.
+  - Enter sends a question.
+  - Guardrail hits are logged as CHAT_GUARDRAIL.
+  - Chat history is cleared on dataset change and on Reset.
+- `index.html` loads js/chat.js and adds the `#chat` container. `css/style.css` has the drawer styles.
+- Result: 132 passed, 0 failed, 132 total.
+
+**What I changed:** Tested the chatbot by hand in the browser with my own questions, including Vietnamese without accents and typos, and checked that answers changed after the CFO's decision and the swap confirmation. Found two problems. First, answer quality: "explain maturity ladder" had no matching topic, so it was forced into the nearest intent and answered with a fixed "Yes. On Day 60…" template; I asked for a concept/screen explainer intent, answers shaped by question type, a "Did you mean…?" step when two intents score closely, and one-turn follow-up context. Second, a usability bug: clicking "Go to screen" or "Show how I understood this" scrolled the chat back to the top. I also noticed that the AI's tests mostly reused its own example questions, so I wrote a separate held-out question set to measure accuracy honestly.

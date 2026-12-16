@@ -61,6 +61,8 @@
       convert: function (v) { var d = parseDate(v); return d ? d.day : null; }, label: 'a date (dd/mm/yyyy or yyyy-mm-dd)' },
     number: { sniff: function (v) { var n = parseAmount(v); return n != null && n > 0; },
       convert: function (v) { var n = parseAmount(v); return n != null && n > 0 ? n : null; }, label: 'a positive amount' },
+    balance: { sniff: function (v) { return parseAmount(v) != null; }, // any amount, zero and overdraft included
+      convert: function (v) { return parseAmount(v); }, label: 'an amount' },
     rate: { sniff: function (v) { var n = parseAmount(v); return n != null && n >= 1000 && n <= 100000; },
       convert: function (v) { var n = parseAmount(v); return n != null && n >= 1000 && n <= 100000 ? n : null; }, label: 'a USD/VND rate' },
     currency: { sniff: function (v) { return /^[A-Za-z]{3}$/.test(v.trim()); },
@@ -131,6 +133,32 @@
         { field: 'description', label: 'Description', type: 'text', required: false }
       ],
       rules: [accountCurrencyRule, statementTotalsRule]
+    },
+    // Open API (simulated) responses use the same layer: transactions are validated as bankEntry records,
+    // account balances and FX rate quotes with the two schemas below.
+    apiAccount: {
+      label: 'Open API account balance', key: ['accountId'], currencies: ['USD', 'VND'],
+      fields: [
+        { field: 'consentId', label: 'Consent', type: 'text', required: true },
+        { field: 'accountId', label: 'Account', type: 'code', required: true },
+        { field: 'currency', label: 'Currency', type: 'currency', required: true },
+        { field: 'owner', label: 'Account owner', type: 'code', required: true, entity: true },
+        { field: 'bank', label: 'Bank', type: 'code', required: true, bank: true },
+        { field: 'availableBalance', label: 'Available balance', type: 'balance', required: true },
+        { field: 'balanceDate', label: 'Balance date', type: 'date', required: true }
+      ]
+    },
+    rateQuote: {
+      label: 'Open API FX rate quote', key: ['quoteId'], currencies: null,
+      fields: [
+        { field: 'quoteId', label: 'Quote id', type: 'code', required: true },
+        { field: 'bank', label: 'Bank', type: 'code', required: true, bank: true },
+        { field: 'pair', label: 'Currency pair', type: 'enum', values: ['USD/VND'], required: true },
+        { field: 'type', label: 'Rate type', type: 'enum', values: ['LISTED', 'INDICATIVE_FORWARD', 'EXECUTABLE_QUOTE'], required: true },
+        { field: 'rate', label: 'Rate', type: 'rate', required: true },
+        { field: 'valueDate', label: 'Value date', type: 'date', required: true },
+        { field: 'timestamp', label: 'Quote time', type: 'date', required: true }
+      ]
     }
   };
   function schemaField(schema, name) { return schema.fields.filter(function (f) { return f.field === name; })[0]; }
@@ -543,7 +571,9 @@
   }
 
   // Group valid statement entries by bank + reference into postings (USD leg + VND leg of one deal = one posting).
-  function camtToPostings(v) {
+  // opts: { idPrefix (default 'CAMT-'), source (default 'camt.053') } – the Open API feed reuses this grouping.
+  function camtToPostings(v, opts) {
+    opts = opts || {};
     var groups = {}, order = [];
     validRows(v).forEach(function (r) {
       var x = r.value, k = x.bank + '|' + x.reference;
@@ -558,16 +588,25 @@
       var kind = (g.usd === 0 && g.vnd < 0 && /fee|charge|phi/i.test(desc)) ? 'CHARGE'
         : (g.vnd === 0 && /transfer|chuyen/i.test(desc)) ? 'TRANSFER'
         : (g.vnd === 0 && g.usd > 0 ? 'RECEIPT' : 'FX');
-      return { id: 'CAMT-' + g.first.entryRef, bank: g.first.bank, day: g.first.valueDate, kind: kind, ref: g.first.reference,
-        usd: g.usd, vnd: g.vnd, description: desc, source: 'camt.053' };
+      return { id: (opts.idPrefix || 'CAMT-') + g.first.entryRef, bank: g.first.bank, day: g.first.valueDate, kind: kind, ref: g.first.reference,
+        usd: g.usd, vnd: g.vnd, description: desc, source: opts.source || 'camt.053' };
     });
   }
   function importBankStatement(d, parsed, v) {
     var data = clone(d), postings = camtToPostings(v);
     data.postings = (data.postings || []).concat(postings);
     var asOfChanged = false, created = parseDate(parsed.createdAt);
+    if (created && v.summary.valid + v.summary.skipped > 0) {
+      // The statement shows each bank's activity up to the day before it was created.
+      if (!data.baseAsOf && data.asOf) data.baseAsOf = clone(data.asOf);
+      data.statementObserved = data.statementObserved || {};
+      (parsed.statements || []).forEach(function (s) {
+        if (s.bank) data.statementObserved[s.bank] = Math.max(data.statementObserved[s.bank] || 0, created.day - 1);
+      });
+    }
     if (postings.length && created && data.asOf && created.day > data.asOf.day) {
       data.asOf = { day: created.day, timestamp: parsed.createdAt }; asOfChanged = true;
+      data.statementAsOf = clone(data.asOf);
     }
     return { data: data, added: postings.map(function (p) { return p.id; }), skipped: v.summary.skipped, rejected: v.summary.invalid, asOfChanged: asOfChanged };
   }

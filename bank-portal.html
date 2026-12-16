@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SIM-BANK Global Markets – simulated dealing platform</title>
+  <style>
+    /* Deliberately a different "company" from FXShield: serif type, green and gold, square corners. */
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif; background: #f3f1ea; color: #1d2a24; font-size: 15px; }
+    .sim-banner { background: #b3001b; color: #fff; text-align: center; padding: 10px 12px; font-family: Arial, Helvetica, sans-serif;
+      font-weight: 800; letter-spacing: .6px; text-transform: uppercase; font-size: 14px; }
+    .sim-banner small { display: block; font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 12px; opacity: .9; margin-top: 2px; }
+    header { background: #0d3b2e; color: #f3e6b8; padding: 16px 28px; display: flex; align-items: center; gap: 14px; border-bottom: 4px solid #c9a227; }
+    .crest { width: 42px; height: 42px; border: 2px solid #c9a227; display: grid; place-items: center; font-weight: 700; color: #c9a227; font-size: 18px; }
+    header h1 { margin: 0; font-size: 20px; font-weight: 400; letter-spacing: 1px; }
+    header .sub { font-size: 12px; opacity: .8; font-style: italic; }
+    main { max-width: 860px; margin: 24px auto; padding: 0 16px; }
+    .panel { background: #fff; border: 1px solid #d8d2bd; padding: 20px 24px; margin-bottom: 18px; }
+    .panel h2 { margin: 0 0 12px; font-size: 18px; font-weight: 400; color: #0d3b2e; border-bottom: 1px solid #e6dfc8; padding-bottom: 8px; }
+    dl { display: grid; grid-template-columns: 200px 1fr; gap: 6px 12px; margin: 0; }
+    dt { color: #5d6b63; } dd { margin: 0; font-weight: 700; }
+    button { font-family: inherit; font-size: 15px; padding: 9px 18px; border: 0; background: #0d3b2e; color: #f3e6b8; cursor: pointer; }
+    button.gold { background: #c9a227; color: #0d3b2e; font-weight: 700; }
+    button.plain { background: #fff; color: #0d3b2e; border: 1px solid #0d3b2e; }
+    button[disabled] { opacity: .4; cursor: not-allowed; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
+    label.f { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #5d6b63; }
+    label.f input { font-family: inherit; font-size: 16px; padding: 7px 9px; border: 1px solid #b9b29a; width: 170px; }
+    .hint { font-size: 12px; color: #5d6b63; font-style: italic; }
+    .quote { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px; }
+    .leg { border: 1px solid #e6dfc8; background: #faf8f1; padding: 12px 14px; }
+    .leg .k { font-size: 12px; color: #5d6b63; text-transform: uppercase; letter-spacing: .5px; }
+    .leg .v { font-size: 22px; color: #0d3b2e; margin-top: 4px; }
+    .err { color: #b3001b; font-size: 13px; margin-top: 8px; }
+    .ok { color: #1d6b3a; font-weight: 700; }
+    textarea { width: 100%; font-family: Consolas, "Courier New", monospace; font-size: 12px; border: 1px solid #b9b29a; padding: 8px; background: #faf8f1; }
+    .status { margin-top: 10px; padding: 10px 12px; background: #faf8f1; border-left: 4px solid #c9a227; font-size: 14px; }
+    footer { text-align: center; font-size: 12px; color: #5d6b63; padding: 20px; }
+  </style>
+</head>
+<body>
+  <div class="sim-banner" role="note">SIMULATED BANK PLATFORM – not a real bank, not a real trade
+    <small>Synthetic data – decision support only – no trading, payments or advice (FINA3100 prototype)</small></div>
+  <header>
+    <div class="crest" aria-hidden="true">SB</div>
+    <div><h1 id="bank-name">SIM-BANK Global Markets</h1><div class="sub">Corporate dealing – simulated</div></div>
+  </header>
+  <main id="app"></main>
+  <footer>SIM-BANK-A and SIM-BANK-B are fictitious. No real bank, account, rate or trade is involved.</footer>
+
+  <!-- Classic scripts only (works from file://). The platform reuses the synthetic calendar and the pure hand-off helpers. -->
+  <script src="js/data.js"></script>
+  <script src="js/openapi.js"></script>
+  <script>
+  (function () {
+    'use strict';
+    var D = window.FXData, OA = window.FXOpenAPI, app = document.getElementById('app');
+    var hand = OA.parseHandoff(window.location.search);
+    var signedIn = false, conf = null, sendStatus = '', fileStatus = '';
+    var hasQuery = String(window.location.search || '').replace(/^\?/, '').length > 0;
+    var deal = null;
+
+    function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+    function num(n, dp) { var p = Number(n).toFixed(dp).split('.'); p[0] = p[0].replace(/\B(?=(\d{3})+(?!\d))/g, ','); return p.join('.'); }
+    function dayLabel(d) { return 'Day ' + d + ' (' + D.dayDate(d) + ')'; }
+    function nowHm() { var t = new Date(); return ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2); }
+
+    if (hand.ok) {
+      var p = hand.payload;
+      document.getElementById('bank-name').textContent = p.bank + ' Global Markets';
+      deal = { usd: p.usd, nearDay: p.nearDay, farDay: p.farDay };
+    }
+
+    function render() {
+      if (!hasQuery) {
+        app.innerHTML = '<div class="panel"><h2>No hand-off request – open this platform from FXShield</h2>' +
+          '<p>This simulated platform only shows a deal request sent by FXShield (for example the CFO choosing Path B, or the accountant\'s ' +
+          '"Request term-change swap on SIM-BANK platform" button on a liquidity shortfall).</p></div>';
+        return;
+      }
+      if (!hand.ok) {
+        app.innerHTML = '<div class="panel"><h2>Deal request not readable</h2><p>This page expects a deal request from FXShield in the address.</p>' +
+          '<ul>' + hand.errors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
+        return;
+      }
+      var p = hand.payload;
+      var html = '<div class="panel"><h2>Deal request received from FXShield</h2><dl>' +
+        '<dt>Client</dt><dd>' + esc(p.entity) + '</dd>' +
+        '<dt>Product</dt><dd>' + 'FX swap – term change (buy USD near, sell USD far)' + '</dd>' +
+        '<dt>For invoice</dt><dd>' + esc(p.obligationId) + '</dd>' +
+        '<dt>Requested amount</dt><dd>USD ' + num(p.usd, 0) + '</dd>' +
+        '<dt>Near leg</dt><dd>' + dayLabel(p.nearDay) + '</dd>' +
+        '<dt>Far leg</dt><dd>' + dayLabel(p.farDay) + '</dd>' +
+        '<dt>Trade date</dt><dd>' + dayLabel(p.day) + '</dd></dl></div>';
+      if (!signedIn) {
+        html += '<div class="panel"><h2>Sign in</h2><p>This simulation has no sign-in fields and asks for no credentials.</p>' +
+          '<div class="row"><button type="button" class="gold" data-act="sign-in">Sign in as ' + esc(p.entity) + ' authorised user (simulated – the real bank would use its own login and OTP)</button></div></div>';
+        app.innerHTML = html; return;
+      }
+      var L = OA.portalLimits(p), errs = OA.checkDeal(p, deal);
+      html += '<div class="panel"><h2>Deal ticket</h2><div class="ok">Signed in as ' + esc(p.entity) + ' treasury user (simulated)</div>' +
+        '<div class="row">' +
+          '<label class="f">Amount (USD)<input type="number" data-f="usd" min="' + L.usdMin + '" max="' + L.usdMax + '" step="' + L.usdStep + '" value="' + esc(deal.usd) + '"' + (conf ? ' disabled' : '') + '></label>' +
+          '<label class="f">Near leg day<input type="number" data-f="nearDay" min="' + L.nearMin + '" value="' + esc(deal.nearDay) + '"' + (conf ? ' disabled' : '') + '></label>' +
+          '<label class="f">Far leg day<input type="number" data-f="farDay" min="' + L.farMin + '" max="' + L.farMax + '" value="' + esc(deal.farDay) + '"' + (conf ? ' disabled' : '') + '></label>' +
+        '</div><div class="hint">Limits: USD ' + num(L.usdMin, 0) + '–' + num(L.usdMax, 0) + ' in steps of ' + num(L.usdStep, 0) + '; ' +
+          'near leg from Day ' + L.nearMin + ', far leg after the near leg up to Day ' + L.farMax + '.</div>';
+      if (errs.length) html += '<div class="err">' + errs.map(esc).join('<br>') + '</div>';
+      else {
+        html += '<div class="quote">' +
+          '<div class="leg"><div class="k">Near leg – you buy USD ' + num(deal.usd, 0) + '</div><div class="v">' + num(OA.indicativeRate(deal.nearDay), 1) + '</div><div class="hint">' + esc(dayLabel(deal.nearDay)) + '</div></div>' +
+            '<div class="leg"><div class="k">Far leg – you sell USD ' + num(deal.usd, 0) + '</div><div class="v">' + num(OA.indicativeRate(deal.farDay), 1) + '</div><div class="hint">' + esc(dayLabel(deal.farDay)) + '</div></div>' +
+          '</div><div class="hint">Indicative VND per USD from the synthetic SIM-BANK curve. Not a real quote.</div>';
+      }
+      if (!conf) html += '<div class="row"><button type="button" class="gold" data-act="confirm"' + (errs.length ? ' disabled' : '') + '>Confirm deal (simulated)</button></div>';
+      html += '</div>';
+      if (conf) {
+        html += '<div class="panel"><h2>Confirmation ' + esc(conf.id) + '</h2>' +
+          '<p>Synthetic confirmation (<b>simulated: true</b>), dealer ref <b>' + esc(conf.dealerRef) + '</b>, signed by <b>' + esc(conf.authorisedSignatory) + '</b>.</p>' +
+          '<textarea id="conf-json" rows="12" readonly>' + esc(JSON.stringify(conf, null, 2)) + '</textarea>' +
+          '<div class="row"><button type="button" data-act="send">Send to FXShield again</button><button type="button" class="plain" data-act="download">Download confirmation (.json)</button></div>' +
+          (sendStatus ? '<div class="status">' + esc(sendStatus) + '</div>' : '') +
+          (fileStatus ? '<div class="status">' + esc(fileStatus) + '</div>' : '') + '</div>';
+      }
+      app.innerHTML = html;
+    }
+
+    function sendToFxShield() {
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(conf, '*'); // file:// pages have origin "null"; FXShield checks the sender window and validates the payload
+          sendStatus = 'Sent to FXShield (stands in for the bank sending the confirmation by API). Switch back to the FXShield window: it validates the confirmation before recording it.';
+        } else {
+          sendStatus = 'FXShield window not reachable (this page was opened from a link, or FXShield was closed). ' + FALLBACK;
+        }
+      } catch (e) {
+        sendStatus = 'The browser blocked sending to FXShield (' + e.message + '). ' + FALLBACK;
+      }
+    }
+    var FALLBACK = 'Click "Download confirmation (.json)"; in FXShield the Treasury accountant imports the file on screen 2 Import & mapping → Forward confirmations (Choose file…).';
+    function downloadJson() {
+      var blob = new Blob([JSON.stringify(conf, null, 2)], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a'); a.href = url; a.download = conf.id + '.json';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      fileStatus = 'Downloaded ' + conf.id + '.json. In FXShield (Treasury accountant): 2 Import & mapping → Forward confirmations → Choose file… and select it.';
+    }
+
+    app.addEventListener('click', function (ev) {
+      var b = ev.target.closest ? ev.target.closest('[data-act]') : null;
+      if (!b || b.disabled) return;
+      var act = b.getAttribute('data-act');
+      if (act === 'sign-in') signedIn = true;
+      else if (act === 'confirm') {
+        if (OA.checkDeal(hand.payload, deal).length) return;
+        conf = OA.createConfirmation(hand.payload, deal, D.ts(hand.payload.day, nowHm()));
+        sendToFxShield();
+      } else if (act === 'send') sendToFxShield();
+      else if (act === 'download') downloadJson();
+      render();
+    });
+    app.addEventListener('change', function (ev) {
+      var f = ev.target.getAttribute && ev.target.getAttribute('data-f');
+      if (!f) return;
+      var v = ev.target.value === '' ? null : Number(ev.target.value);
+      deal[f] = v;
+      render();
+    });
+    render();
+  })();
+  </script>
+</body>
+</html>

@@ -18,6 +18,25 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
   (label format).
 
 
+## Manual browser checks
+
+Run by the student by double-clicking index.html (file://); Claude does not open a browser.
+
+| Date | Browser | Check | Result |
+|---|---|---|---|
+| 16 Dec 2026 | Chrome | Test 1 – CFO Path B → bank-portal.html → Confirm deal → postMessage round trip, mismatch cleared | Pass |
+| 16 Dec 2026 | Chrome | Test 2 – same confirmation received again → DUPLICATE_ID rejected | Pass |
+| 16 Dec 2026 | Chrome | Test 3 – pop-up blocked → notice + fallback (tested with the old paste box) | Pass |
+| 16 Dec 2026 | Edge | Test 1 – postMessage round trip | Pass |
+| 16 Dec 2026 | Edge | Test 2 – duplicate rejected | Pass |
+| 16 Dec 2026 | Edge | Test 3 – pop-up blocked + fallback (tested with the old paste box) | Pass |
+| 16 Dec 2026 | Chrome | Test 4 – download-and-import fallback: Download confirmation (.json) in bank-portal.html → screen 2 Forward confirmations → Choose file… → validated, mismatch cleared | ____ (to be filled in) |
+| 16 Dec 2026 | Edge | Test 4 – download-and-import fallback (same steps) | ____ (to be filled in) |
+
+Note: Test 3 was run before the Phase 4 review replaced the paste box with "Download confirmation (.json)" +
+import on screen 2. Test 4 (the new download-and-import fallback) was reported as checked on 16 Dec; the result
+was not stated, so it is left blank for the student to fill in. Automated cover: tests R08 and R11 (stub DOM only).
+
 ## Known limitations
 
 - **Stress is measured from the budget rate (open decision #2, Phase 1).** The policy calculator applies the stress
@@ -38,8 +57,11 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
   budget rate is the VND-weighted average across invoices, and the hedge maturity is the latest receipt across all
   invoices + 7 days. With one invoice (INV-001) this is exact; with several invoices a per-invoice calculation would
   be needed.
-- **Ladder opening balance (Phase 1b decision #2).** `buildLadder` defaults to 0; the UI passes the dataset's
-  `usdBalances` as `openingBalances` until Prompt 4 replaces them with Open Banking balances.
+- **Ladder opening balance (Phase 1b decision #2; updated in Prompt 4).** `buildLadder` defaults to 0. The UI passes
+  `openingBalancesFromDataset`: balances from connected Open API feeds, and `usdBalances` for banks that are not
+  connected. A Day-76 feed returns balances *after* the Day 60–75 activity, while the ladder still adds the scheduled
+  Day 60–75 events. With the reference data the USD balances are 0, so the numbers are not affected; with real data the
+  ladder would need an "as of" cut so events already in the balance are not counted twice.
 - **Forwards maturing after the last receipt need a timing component in the bridge (Phase 3 review).** `settle`
   converts surplus USD on the day it arrives and does not hold USD for a later delivery. A new hedge on the Day-82 rule
   (latest receipt Day 75 + 7-day buffer) would deliver USD that arrived on Day 75, so settlement reports a Day-82
@@ -50,3 +72,28 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
   more dot groups) as Vietnamese thousands, but a single group such as "100.000" is treated as a decimal (100.0), not
   as 100,000. ERP exports should use "100,000" or "100000"; an ambiguous value in a USD amount column can pass type
   checks with the wrong magnitude, so totals checks (invoice total) are the safety net.
+- **The ladder includes confirmed swap legs but not a Path A spot purchase (Prompt 4).** A validated swap confirmation is a
+  contracted cash flow, so its legs move the USD 10,000 from Day 60 to Day 75 in the ladder and the Day-60 shortfall
+  disappears (test B03 changed: before Prompt 4 it expected the shortfall to stay visible as RESOLVED). Path A has no
+  confirmation, so its spot purchase is not in the ladder: the Day-60 shortfall stays visible, marked RESOLVED. The
+  linked shortfall behind EXPECTED_RECEIPT_MISSING is measured with the chosen path's legs added, so it is correct for
+  both paths (Path B: USD 10,000 on Day 75; Path A: none).
+- **The Open API feed jumps from the as-of day to Day 76 (Prompt 4).** Like the statement sample, the mocked feed
+  follows the settlement path. With no path it shows the Day-45 picture (balances only); with a path it shows all
+  Day 60–75 activity up to Day 76. There is no day-by-day clock. After the CFO decides, the user clicks Refresh feed.
+- **The missing-receipt demo is a labelled test scenario (Prompt 4).** None of the reference data has a receipt that
+  fails to arrive. The "Scenario: customer misses the Day-75 instalment (SIM-BANK-B)" feed option removes that receipt and
+  every SIM-BANK-B entry that depends on it (the conversion and, in Path B, the transfer to SIM-BANK-A). The SIM-BANK-A
+  feed is unchanged: in Path B it still shows the incoming transfer, which only a SIM-BANK-A-side variant could remove.
+- **Connecting only one bank gives a partial view (Prompt 4).** Settlement uses bank postings as soon as any exist, so
+  with only SIM-BANK-A connected after Day 75 the SIM-BANK-B legs show as MISSING postings, and the "Actual" VND is
+  what has been posted so far. Receipts at the bank that is not connected show NOT_OBSERVED, not MISSING.
+- **postMessage from the bank platform uses target "*" (Prompt 4).** Pages opened from file:// have origin "null", so a
+  specific target origin cannot be named. FXShield accepts messages only from the window it opened (`ev.source`). It
+  checks the payload shape (`parseConfirmationPayload`) and then runs `validateConfirmation` before recording anything.
+  A window opened from the pop-up-blocked fallback link cannot send messages back (no opener). That route (since the
+  Phase 4 review) is "Download confirmation (.json)" in the bank platform, then import of the file on screen 2
+  (Forward confirmations). The import runs the same `parseConfirmationPayload` → `validateConfirmation` → `swapConfirmed`
+  path, and the audit log records channel "file".
+- **Consent expiry is not reachable in the demo (Prompt 4).** Consents expire 90 days after the as-of day (Day 135).
+  The synthetic calendar stops at Day 76, so EXPIRED is covered by test OA02 only.

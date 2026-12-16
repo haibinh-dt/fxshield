@@ -14,7 +14,8 @@
   var STALE_MINUTES = { EXECUTABLE_QUOTE: 15, INDICATIVE_FORWARD: 1440, LISTED: 1440, REFERENCE: 1440 };
   var OWNER = {
     MATURITY_MISMATCH: 'Treasury accountant', LIQUIDITY_SHORTFALL: 'CFO', OVER_HEDGE: 'CFO',
-    POSTING_DIFFERENCE: 'Treasury accountant', FEE_REVIEW: 'Treasury accountant', STALE_RATE: 'Treasury accountant'
+    POSTING_DIFFERENCE: 'Treasury accountant', FEE_REVIEW: 'Treasury accountant', STALE_RATE: 'Treasury accountant',
+    EXPECTED_RECEIPT_MISSING: 'Treasury accountant', SWAP_POSTED_WITHOUT_CONFIRMATION: 'Treasury accountant'
   };
   var SEVERITY_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
   var GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
@@ -77,6 +78,9 @@
   // ---------------------------------------------------------------- ladder
   // Cumulative USD balance (all banks) per dated event. Same day: inflows before outflows.
   // opts.openingBalances = { USD, VND } (default 0), e.g. from Open Banking balances.
+  // Recorded (validated) term-change swaps are contracted cash flows: near leg buys USD, far leg sells it, so a confirmed
+  // swap re-links the mismatched USD from the forward day to the new receipt day.
+  // opts.extraEvents = [{ day, usd, type, sourceId }] for what-if views (e.g. a receipt that did not arrive).
   function buildLadder(d, opts) {
     var ob = (opts && opts.openingBalances) || {};
     var opening = ob.USD || 0, openingVnd = ob.VND || 0;
@@ -90,6 +94,13 @@
     (d.forwards || []).forEach(function (f) {
       ev.push({ day: f.valueDay, usd: f.side === 'SELL' ? -f.usd : f.usd,
         type: f.side === 'SELL' ? 'FWD_DELIVERY' : 'FWD_RECEIPT', sourceId: f.id, obligationId: f.obligationId || null, bank: f.bank });
+    });
+    (d.swapConfirmations || []).forEach(function (c) {
+      ev.push({ day: c.nearDay, usd: c.usd, type: 'SWAP_NEAR', sourceId: c.id, obligationId: c.obligationId || null, bank: c.bank });
+      ev.push({ day: c.farDay, usd: -c.usd, type: 'SWAP_FAR', sourceId: c.id, obligationId: c.obligationId || null, bank: c.bank });
+    });
+    ((opts && opts.extraEvents) || []).forEach(function (x) {
+      ev.push({ day: x.day, usd: x.usd, type: x.type || 'WHAT_IF', sourceId: x.sourceId || 'WHAT-IF', obligationId: x.obligationId || null, bank: x.bank || null });
     });
     ev.sort(function (a, b) {
       if (a.day !== b.day) return a.day - b.day;
@@ -195,7 +206,9 @@
           err = addLeg('SPOT-D' + x.day, 'spot', 'BUY', x.usd, q.rate, x.day, q.bank, q.id);
         } else {
           if (x.newReceiptDay == null) return fail('NO_NEW_RECEIPT_DAY', 'No later receipt to set the swap far leg.', { day: x.day });
-          var near = R.get('swap_near', x.day), far = R.get('swap_far', x.newReceiptDay);
+          var sc = confirmedSwapFor(d, x); // a validated confirmation fixes the swap terms
+          var near = sc ? { id: sc.id, rate: sc.nearRate, bank: sc.bank } : R.get('swap_near', x.day);
+          var far = sc ? { id: sc.id, rate: sc.farRate, bank: sc.bank } : R.get('swap_far', x.newReceiptDay);
           if (!near || !far) return fail('MISSING_RATE', 'No term-change swap quote for Day ' + x.day + '/' + x.newReceiptDay + '.');
           err = addLeg('SWAP-NEAR-D' + x.day, 'swap', 'BUY', x.usd, near.rate, x.day, near.bank, near.id) ||
                 addLeg('SWAP-FAR-D' + x.newReceiptDay, 'swap', 'SELL', x.usd, far.rate, x.newReceiptDay, far.bank, far.id);
@@ -288,10 +301,43 @@
   // ---------------------------------------------------------------- exceptions
   // A swap confirmation closes a mismatch when it covers the same obligation, near day = forward day,
   // far day = new receipt day, and at least the mismatched USD. (Validation of the confirmation itself: Prompt 4.)
-  function swapConfirmed(d, m) {
-    return (d.swapConfirmations || []).some(function (c) {
+  function confirmedSwapFor(d, m) {
+    return (d.swapConfirmations || []).filter(function (c) {
       return c.obligationId === m.obligationId && c.nearDay === m.day && c.farDay === m.newReceiptDay && c.usd >= m.usd;
+    })[0] || null;
+  }
+  function swapConfirmed(d, m) { return !!confirmedSwapFor(d, m); }
+  // Last day for which FXShield has seen a bank's account activity: connected Open API feed, imported statement,
+  // or (for datasets that already hold bank postings) the latest posting day. null = bank not observed.
+  function observedThroughDay(d, bank) {
+    var days = [];
+    var f = d.feeds && d.feeds[bank];
+    if (f && f.observedThroughDay != null) days.push(f.observedThroughDay);
+    if (d.statementObserved && d.statementObserved[bank] != null) days.push(d.statementObserved[bank]);
+    (d.postings || []).forEach(function (p) { if (p.bank === bank) days.push(p.day); });
+    return days.length ? Math.max.apply(null, days) : null;
+  }
+  // Scheduled USD receipts vs RECEIPT postings (ref = invoice id) at the receiving bank on the scheduled day.
+  // MATCHED / MISSING (due and observed, not received in full) / NOT_DUE (after the observed day) / NOT_OBSERVED.
+  function receiptMatches(d) {
+    var out = [];
+    (d.obligations || []).forEach(function (o) {
+      if (o.direction === 'PAYABLE') return;
+      o.schedule.forEach(function (s) {
+        var bank = s.receivingBank || null;
+        var posts = (d.postings || []).filter(function (p) {
+          return p.kind === 'RECEIPT' && p.ref === o.id && p.day === s.day && (!bank || p.bank === bank);
+        });
+        var received = sum(posts, function (p) { return p.usd; });
+        var obs = bank ? observedThroughDay(d, bank)
+          : BANKS.map(function (b) { return observedThroughDay(d, b); }).reduce(function (m, x) { return x == null ? m : (m == null ? x : Math.max(m, x)); }, null);
+        var status = received >= s.usd ? 'MATCHED' : (obs == null ? 'NOT_OBSERVED' : (s.day > obs ? 'NOT_DUE' : 'MISSING'));
+        out.push({ obligationId: o.id, scheduleId: s.id, day: s.day, usd: s.usd, bank: bank, receivedUsd: received,
+          missingUsd: status === 'MISSING' ? s.usd - received : 0, status: status, observedThroughDay: obs,
+          postingIds: posts.map(function (p) { return p.id; }) });
+      });
     });
+    return out;
   }
   function allSwapsConfirmed(d) {
     var mism = computeMismatches(d);
@@ -325,7 +371,7 @@
     }
     function push(type, severity, x) { out.push(makeException(type, severity, x)); }
     var resolvedText = mismatchStatus === 'RESOLVED' ? ' Settled via Path ' + resolvedBy + '.'
-      : (mismatchStatus === 'AWAITING_BANK_CONFIRMATION' ? ' Path B: swap requested from bank; closes when a matching swap confirmation is imported.' : '');
+      : (mismatchStatus === 'AWAITING_BANK_CONFIRMATION' ? ' Path B: swap requested from bank; closes when a validated swap confirmation is received from the bank platform.' : '');
 
     computeMismatches(d).forEach(function (m) {
       var f = (d.forwards || []).filter(function (x) { return x.id === m.forwardId; })[0];
@@ -381,6 +427,59 @@
         }
       });
     }
+    if (settlement && settlement.ok && settlement.path === 'B' && settlement.postingsSource === 'bank' && !d.settledPath && !allSwapsConfirmed(d)) {
+      var swapPosted = settlement.postingChecks.filter(function (c) { return c.legKind === 'swap' && c.postedVnd != null; });
+      if (swapPosted.length) {
+        push('SWAP_POSTED_WITHOUT_CONFIRMATION', 'HIGH', {
+          usd: swapPosted[0].usd, vnd: null, day: swapPosted[0].day, bank: swapPosted[0].bank,
+          sourceIds: uniq(swapPosted.map(function (c) { return c.ref; }).concat(swapPosted.map(function (c) { return c.postingId; }))),
+          message: swapPosted[0].bank + ' posted swap legs ' + swapPosted.map(function (c) { return c.ref; }).join(' / ') +
+            ' but no validated swap confirmation is recorded. Matching postings do not close the case.',
+          action: 'Obtain the confirmation from the bank platform (or paste it) so FXShield can validate it.'
+        });
+      }
+    }
+    // Expected receipts that have not arrived. The linked shortfall is measured after the chosen path's own legs
+    // (spot purchase, or swap legs not yet in the ladder) with the missing USD taken out.
+    var pathLegs = [];
+    if (settlement && settlement.ok) {
+      var swapsInLadder = (d.swapConfirmations || []).length > 0;
+      settlement.legs.forEach(function (l) {
+        if (l.kind === 'spot' || (l.kind === 'swap' && !swapsInLadder)) {
+          pathLegs.push({ day: l.day, usd: l.side === 'BUY' ? l.usd : -l.usd, type: 'PATH_' + l.kind.toUpperCase(), sourceId: l.id });
+        }
+      });
+    }
+    receiptMatches(d).filter(function (r) { return r.status === 'MISSING'; }).forEach(function (r) {
+      var withL = buildLadder(d, { openingBalances: opts.openingBalances, extraEvents: pathLegs });
+      var without = buildLadder(d, { openingBalances: opts.openingBalances, extraEvents: pathLegs.concat([{ day: r.day, usd: -r.missingUsd, type: 'RECEIPT_MISSING', sourceId: r.scheduleId }]) });
+      var linked = null;
+      without.days.forEach(function (x) {
+        if (linked || x.day < r.day || x.balanceUsd >= 0) return;
+        var base = withL.days.filter(function (y) { return y.day === x.day; })[0];
+        var extra = -x.balanceUsd - Math.max(0, base ? -base.balanceUsd : 0);
+        if (extra > 0) linked = { day: x.day, usd: extra };
+      });
+      var missId = 'EXPECTED_RECEIPT_MISSING-' + r.scheduleId + '-D' + r.day;
+      var sfId = linked ? 'LIQUIDITY_SHORTFALL-' + r.scheduleId + '-D' + linked.day : null;
+      push('EXPECTED_RECEIPT_MISSING', 'HIGH', {
+        usd: r.missingUsd, vnd: vndAt(r.missingUsd, r.day), day: r.day, bank: r.bank, sourceIds: [r.scheduleId, r.obligationId],
+        receivedUsd: r.receivedUsd, observedThroughDay: r.observedThroughDay, linkedShortfall: linked, linkedExceptionId: sfId,
+        message: r.scheduleId + ': USD ' + groupNum(r.usd, 0) + ' due at ' + (r.bank || 'any bank') + ' on Day ' + r.day + ' has not arrived' +
+          (r.receivedUsd ? ' (received USD ' + groupNum(r.receivedUsd, 0) + ')' : '') + '; bank data observed through Day ' + r.observedThroughDay + '.' +
+          (linked ? ' Without it: linked LIQUIDITY_SHORTFALL USD ' + groupNum(linked.usd, 0) + ' on Day ' + linked.day + '.' : ' No USD shortfall follows from it on the current path.'),
+        action: 'Ask the customer for remittance details and update the ERP schedule if the payment date has changed.'
+      });
+      if (linked) {
+        push('LIQUIDITY_SHORTFALL', 'HIGH', {
+          usd: linked.usd, vnd: vndAt(linked.usd, linked.day), day: linked.day, sourceIds: [r.scheduleId, r.obligationId],
+          status: 'OPEN', linkedTo: missId,
+          message: 'If ' + r.scheduleId + ' (USD ' + groupNum(r.missingUsd, 0) + ') does not arrive, the USD balance falls to -' + groupNum(linked.usd, 0) +
+            ' on Day ' + linked.day + ' (linked to EXPECTED_RECEIPT_MISSING).',
+          action: 'CFO to approve how the USD ' + groupNum(linked.usd, 0) + ' is funded before Day ' + linked.day + '.'
+        });
+      }
+    });
     (d.rates || []).forEach(function (r) {
       var limit = STALE_MINUTES[r.type];
       if (!limit || r.scenario || !d.asOf || r.day < d.asOf.day) return;
@@ -502,26 +601,50 @@
   }
 
   // ---------------------------------------------------------------- confirmation validation
+  // Codes are the same as the import layer: MISSING_FIELD / MISSING_SIGNATORY / TENOR_TOO_SHORT / TENOR_TOO_LONG / DUPLICATE_ID …
+  // c.product === 'TERM_CHANGE_SWAP' -> swap confirmation (near/far legs); otherwise a forward confirmation.
   var REQUIRED_FIELDS = ['id', 'entity', 'bank', 'side', 'usd', 'rate', 'tradeDay', 'valueDay', 'authorisedSignatory', 'obligationId'];
+  var SWAP_FIELDS = ['id', 'entity', 'bank', 'usd', 'tradeDay', 'nearDay', 'farDay', 'nearRate', 'farRate', 'authorisedSignatory', 'obligationId'];
+  var RATE_MIN = 1000, RATE_MAX = 100000, SWAP_POINTS_MAX = 0.02; // plausible USD/VND range; far vs near gap at most 2%
+  function tenorCheck(err, field, tenor) {
+    if (tenor < TENOR_MIN) err(field, 'TENOR_TOO_SHORT', 'Tenor ' + tenor + ' days is below the ' + TENOR_MIN + '-day minimum.');
+    else if (tenor > TENOR_MAX) err(field, 'TENOR_TOO_LONG', 'Tenor ' + tenor + ' days is above the ' + TENOR_MAX + '-day maximum.');
+  }
   function validateConfirmation(c, d, opts) {
     opts = opts || {};
     var errors = [], warnings = [];
     function err(field, code, message) { errors.push({ field: field, code: code, message: message }); }
-    REQUIRED_FIELDS.forEach(function (f) {
+    var isSwap = c.product === 'TERM_CHANGE_SWAP';
+    if (isSwap) opts = { purpose: 'term_change', existingIds: opts.existingIds };
+    (isSwap ? SWAP_FIELDS : REQUIRED_FIELDS).forEach(function (f) {
       var v = c[f];
-      if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) err(f, 'MISSING_FIELD', f + ' is required.');
+      if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) {
+        err(f, f === 'authorisedSignatory' ? 'MISSING_SIGNATORY' : 'MISSING_FIELD', f + ' is required.');
+      }
     });
     var entity = d.entity || ENTITY;
     if (c.entity && c.entity !== entity) err('entity', 'ENTITY_MISMATCH', 'Entity ' + c.entity + ' is not ' + entity + '.');
     if (c.bank && BANKS.indexOf(c.bank) < 0) err('bank', 'UNKNOWN_BANK', 'Bank ' + c.bank + ' is not a connected bank.');
-    if (c.side != null && c.side !== 'SELL' && c.side !== 'BUY') err('side', 'INVALID_SIDE', 'Side must be SELL or BUY.');
+    if (!isSwap && c.side != null && c.side !== 'SELL' && c.side !== 'BUY') err('side', 'INVALID_SIDE', 'Side must be SELL or BUY.');
     if (c.usd != null && !(typeof c.usd === 'number' && c.usd % 1 === 0 && c.usd > 0)) err('usd', 'INVALID_AMOUNT', 'USD amount must be a positive whole number.');
-    if (c.rate != null && !(typeof c.rate === 'number' && isFinite(c.rate) && c.rate > 0)) err('rate', 'INVALID_RATE', 'Rate must be a positive number.');
-    if (typeof c.tradeDay === 'number' && typeof c.valueDay === 'number') {
-      var tenor = c.valueDay - c.tradeDay;
-      if (!tenorOk(tenor)) err('valueDay', 'TENOR_OUT_OF_RANGE', 'Tenor ' + tenor + ' days is outside ' + TENOR_MIN + '-' + TENOR_MAX + ' days.');
+    if (!isSwap && c.rate != null && !(typeof c.rate === 'number' && isFinite(c.rate) && c.rate > 0)) err('rate', 'INVALID_RATE', 'Rate must be a positive number.');
+    if (!isSwap && typeof c.tradeDay === 'number' && typeof c.valueDay === 'number') tenorCheck(err, 'valueDay', c.valueDay - c.tradeDay);
+    if (isSwap) {
+      ['nearRate', 'farRate'].forEach(function (f) {
+        if (c[f] != null && !(typeof c[f] === 'number' && c[f] >= RATE_MIN && c[f] <= RATE_MAX)) {
+          err(f, 'RATE_IMPLAUSIBLE', f + ' ' + c[f] + ' is outside the plausible USD/VND range ' + groupNum(RATE_MIN, 0) + '–' + groupNum(RATE_MAX, 0) + '.');
+        }
+      });
+      if (typeof c.nearRate === 'number' && typeof c.farRate === 'number' && c.nearRate > 0 && Math.abs(c.farRate - c.nearRate) / c.nearRate > SWAP_POINTS_MAX) {
+        err('farRate', 'RATE_IMPLAUSIBLE', 'Far rate ' + groupNum(c.farRate, 1) + ' differs from near rate ' + groupNum(c.nearRate, 1) + ' by more than 2%.');
+      }
+      if (typeof c.nearDay === 'number' && typeof c.farDay === 'number' && typeof c.tradeDay === 'number') {
+        if (c.farDay <= c.nearDay || c.nearDay < c.tradeDay) err('farDay', 'DATES_INVALID', 'Swap dates must satisfy trade day <= near day < far day.');
+        tenorCheck(err, 'farDay', c.farDay - c.tradeDay);
+      }
     }
-    var existing = (d.forwards || []).map(function (f) { return f.id; }).concat(opts.existingIds || []);
+    var existing = (d.forwards || []).map(function (f) { return f.id; })
+      .concat((d.swapConfirmations || []).map(function (x) { return x.id; })).concat(opts.existingIds || []);
     if (c.id && existing.indexOf(c.id) >= 0) err('id', 'DUPLICATE_ID', 'Confirmation ' + c.id + ' is already recorded.');
     var o = (d.obligations || []).filter(function (x) { return x.id === c.obligationId; })[0];
     if (c.obligationId && !o) err('obligationId', 'UNKNOWN_OBLIGATION', 'Obligation ' + c.obligationId + ' not found.');
@@ -540,8 +663,9 @@
         warnings.push({ field: 'usd', code: 'ALLOCATION_CAPPED', message: 'Allocation capped at USD ' + groupNum(cap, 0) +
           (purpose === 'term_change' ? ' (mismatched amount)' : ' (unhedged amount)') + '; USD ' + groupNum(c.usd - alloc, 0) + ' left unallocated.' });
         var excess = c.usd - alloc;
+        var xRate = isSwap ? c.farRate : c.rate;
         exceptions.push(makeException('OVER_HEDGE', 'HIGH', {
-          usd: excess, vnd: typeof c.rate === 'number' ? vnd(excess, c.rate) : null, day: c.valueDay,
+          usd: excess, vnd: typeof xRate === 'number' ? vnd(excess, xRate) : null, day: isSwap ? c.farDay : c.valueDay,
           sourceIds: uniq([c.id, o.id]), bank: c.bank,
           message: 'Confirmation ' + c.id + ' is USD ' + groupNum(c.usd, 0) + ' but only USD ' + groupNum(cap, 0) +
             ' can be allocated to ' + o.id + (purpose === 'term_change' ? ' (mismatched amount)' : ' (unhedged amount)') +
@@ -550,7 +674,16 @@
         }));
       }
     }
-    return { valid: errors.length === 0, errors: errors, warnings: warnings, allocation: allocation, exceptions: exceptions };
+    var closes = null;
+    if (isSwap) {
+      closes = computeMismatches(d).some(function (m) {
+        return m.obligationId === c.obligationId && m.day === c.nearDay && m.newReceiptDay === c.farDay && c.usd >= m.usd;
+      });
+      if (!closes) warnings.push({ field: 'farDay', code: 'DOES_NOT_CLOSE_MISMATCH', message: 'The swap does not match the open mismatch ' +
+        '(same invoice, near day = forward day, far day = new receipt day, USD at least the mismatch); the mismatch stays open.' });
+    }
+    return { valid: errors.length === 0, product: isSwap ? 'TERM_CHANGE_SWAP' : 'FORWARD', errors: errors, warnings: warnings,
+      allocation: allocation, exceptions: exceptions, closesMismatch: closes };
   }
 
   // ---------------------------------------------------------------- audit hash chain (SHA-256, plain JS)
@@ -649,9 +782,15 @@
 
   // ---------------------------------------------------------------- view model for the UI
   // The UI calls analyse() once per render and only formats/lays out what it returns.
+  // Connected banks: balances from the Open API feed replace that bank's usdBalances entry.
   function openingBalancesFromDataset(d) {
-    return { USD: sum(d.usdBalances || [], function (b) { return b.usd || 0; }),
-      VND: sum(d.usdBalances || [], function (b) { return b.vnd || 0; }) };
+    var out = { USD: 0, VND: 0 }, fed = {};
+    Object.keys(d.feeds || {}).forEach(function (bank) {
+      fed[bank] = true;
+      (d.feeds[bank].accounts || []).forEach(function (a) { if (a.currency in out) out[a.currency] += a.balance; });
+    });
+    (d.usdBalances || []).forEach(function (b) { if (!fed[b.bank]) { out.USD += b.usd || 0; out.VND += b.vnd || 0; } });
+    return out;
   }
   // Settled datasets use their settled path; an open mismatch needs a CFO choice ('A'/'B'); otherwise 'NONE'.
   function resolvePath(d, choice) {
@@ -698,7 +837,8 @@
         netUsd: exposure.netUsd, coverPct: exposure.coverPct, residualUsd: exposure.residualUsd, budgetVnd: exposure.budgetVnd,
         minBalanceUsd: ladder.minBalanceUsd, minBalanceDay: minDay ? minDay.day : null,
         openExceptions: open.length, highExceptions: open.filter(function (e) { return e.severity === 'HIGH'; }).length,
-        outcomeVnd: outcome, outcomeKind: outcomeKind, pendingBankConfirmation: pending, varianceVnd: outcome == null ? null : outcome - exposure.budgetVnd,
+        outcomeVnd: outcome, outcomeKind: outcomeKind, pendingBankConfirmation: pending,
+        swapConfirmationMissing: exceptions.some(function (e) { return e.type === 'SWAP_POSTED_WITHOUT_CONFIRMATION'; }), varianceVnd: outcome == null ? null : outcome - exposure.budgetVnd,
         status: !path ? 'AWAITING_DECISION' : (settlement.ok ? 'OK' : settlement.error)
       }
     };
@@ -734,7 +874,7 @@
     HEDGE_BUFFER_DAYS: HEDGE_BUFFER_DAYS, STALE_MINUTES: STALE_MINUTES, GENESIS_HASH: GENESIS_HASH,
     vnd: vnd,
     buildExposure: buildExposure, buildLadder: buildLadder, detectExceptions: detectExceptions,
-    computeMismatches: computeMismatches, swapConfirmed: swapConfirmed, newHedgeMaturityDay: newHedgeMaturityDay, swapFarLegDay: swapFarLegDay,
+    computeMismatches: computeMismatches, swapConfirmed: swapConfirmed, receiptMatches: receiptMatches, observedThroughDay: observedThroughDay, newHedgeMaturityDay: newHedgeMaturityDay, swapFarLegDay: swapFarLegDay,
     tenorOk: tenorOk, deliverableUsd: deliverableUsd,
     stressedRate: stressedRate, policyInputs: policyInputs, policyCover: policyCover, maturityOptions: maturityOptions,
     settle: settle, varianceBridge: varianceBridge, validateConfirmation: validateConfirmation,

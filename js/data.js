@@ -187,6 +187,8 @@
   // ISO 20022 camt.053 bank-to-customer statements (USD + VND account at each bank), one sample per settlement path,
   // so the statement always follows the CFO's chosen path. Only the REF-POSTING statement carries the posting error
   // (Day-75 conversion posted at VND 1,259.5m vs 1,260.0m) and the charge labelled "FX conversion fee".
+  // The statement data is kept as structured records (STATEMENT_SETS): the camt.053 XML samples and the mocked
+  // Open API feed (js/openapi.js) are both generated from the same records, so the two channels always agree.
   function camtEntry(ref, amt, ccy, cd, date, svcrRef, e2e, text) {
     return '      <Ntry>\n' +
       '        <NtryRef>' + ref + '</NtryRef>\n' +
@@ -202,88 +204,109 @@
       '        </TxDtls></NtryDtls>\n' +
       '      </Ntry>\n';
   }
-  function camtStmt(id, acct, ccy, bank, open, close, date, entries) {
+  function camtStmt(s) {
     function bal(code, amt) {
-      return '      <Bal><Tp><CdOrPrtry><Cd>' + code + '</Cd></CdOrPrtry></Tp><Amt Ccy="' + ccy + '">' + amt +
-        '</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>' + date + '</Dt></Dt></Bal>\n';
+      return '      <Bal><Tp><CdOrPrtry><Cd>' + code + '</Cd></CdOrPrtry></Tp><Amt Ccy="' + s.ccy + '">' + amt +
+        '</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>' + s.date + '</Dt></Dt></Bal>\n';
     }
     return '    <Stmt>\n' +
-      '      <Id>' + id + '</Id>\n' +
-      '      <CreDtTm>2026-09-15T09:00:00+07:00</CreDtTm>\n' +
+      '      <Id>' + s.id + '</Id>\n' +
+      '      <CreDtTm>' + STATEMENT_CREATED + '</CreDtTm>\n' +
       '      <Acct>\n' +
-      '        <Id><Othr><Id>' + acct + '</Id></Othr></Id>\n' +
-      '        <Ccy>' + ccy + '</Ccy>\n' +
+      '        <Id><Othr><Id>' + s.account + '</Id></Othr></Id>\n' +
+      '        <Ccy>' + s.ccy + '</Ccy>\n' +
       '        <Ownr><Nm>SYN-GARMENT</Nm></Ownr>\n' +
-      '        <Svcr><FinInstnId><Nm>' + bank + '</Nm></FinInstnId></Svcr>\n' +
+      '        <Svcr><FinInstnId><Nm>' + s.bank + '</Nm></FinInstnId></Svcr>\n' +
       '      </Acct>\n' +
-      bal('OPBD', open) + bal('CLBD', close) + entries + '    </Stmt>\n';
+      bal('OPBD', s.open) + bal('CLBD', s.close) +
+      s.entries.map(function (e) { return camtEntry(e.n, e.amt, s.ccy, e.cd, e.date, e.svcrRef, e.ref, e.text); }).join('') +
+      '    </Stmt>\n';
   }
-  function camtDoc(msgId, comment, stmts) {
+  function camtDoc(set) {
     return '<?xml version="1.0" encoding="UTF-8"?>\n' +
-      '<!-- Synthetic ISO 20022 camt.053 statement. Banks are fictitious. ' + comment + ' -->\n' +
+      '<!-- Synthetic ISO 20022 camt.053 statement. Banks are fictitious. ' + set.comment + ' -->\n' +
       '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">\n' +
       '  <BkToCstmrStmt>\n' +
-      '    <GrpHdr><MsgId>' + msgId + '</MsgId><CreDtTm>2026-09-15T09:00:00+07:00</CreDtTm></GrpHdr>\n' +
-      stmts + '  </BkToCstmrStmt>\n</Document>\n';
+      '    <GrpHdr><MsgId>' + set.msgId + '</MsgId><CreDtTm>' + set.createdAt + '</CreDtTm></GrpHdr>\n' +
+      set.statements.map(camtStmt).join('') + '  </BkToCstmrStmt>\n</Document>\n';
   }
+  var STATEMENT_CREATED = '2026-09-15T09:00:00+07:00'; // Day 76, 09:00
   var D60 = '2026-08-30', D75 = '2026-09-14';
   var RCPT = 'Incoming USD remittance INV-001 SYN-BUYER-01', FWDTXT = 'Forward settlement SIMA-CONF-0001';
+  // e(n, amount, CRDT|DBIT, date, bank entry ref, end-to-end reference, text)
+  function e(n, amt, cd, date, svcrRef, ref, text) { return { n: n, amt: amt, cd: cd, date: date, svcrRef: svcrRef, ref: ref, text: text }; }
+  function stmt(id, account, ccy, bank, open, close, date, entries) {
+    return { id: id, account: account, ccy: ccy, bank: bank, open: open, close: close, date: date, entries: entries };
+  }
+  function set(msgId, comment, statements) { return { msgId: msgId, comment: comment, createdAt: STATEMENT_CREATED, statements: statements }; }
   // Path A (spot cover) – Day 75 conversion and fee posted correctly. REF-POSTING variant: conversion 1,259.5m, "FX conversion fee".
-  function camtPathA(postingError) {
+  function setPathA(postingError) {
     var convVnd = postingError ? '1259500000.00' : '1260000000.00';
     var closeBVnd = postingError ? '3258500000.00' : '3259000000.00';
     var feeText = postingError ? 'FX conversion fee' : 'Account service charge';
-    return camtDoc(postingError ? 'SIM-CAMT053-20260915-001' : 'SIM-CAMT053-20260915-A01',
-      postingError ? 'REF-POSTING case.' : 'Path A (spot cover).',
-      camtStmt('STMT-A-USD-0915', 'SIMA-USD-0001', 'USD', 'SIM-BANK-A', '0.00', '0.00', D75,
-        camtEntry('1', '50000.00', 'USD', 'CRDT', D60, 'SIMA-20260830-0001', 'INV-001', RCPT) +
-        camtEntry('2', '60000.00', 'USD', 'DBIT', D60, 'SIMA-20260830-0002', 'FWD-001', FWDTXT) +
-        camtEntry('3', '10000.00', 'USD', 'CRDT', D60, 'SIMA-20260830-0003', 'SPOT-D60', 'Spot USD purchase')) +
-      camtStmt('STMT-A-VND-0915', 'SIMA-VND-0001', 'VND', 'SIM-BANK-A', '5000000000.00', '6289000000.00', D75,
-        camtEntry('1', '1542000000.00', 'VND', 'CRDT', D60, 'SIMA-20260830-0004', 'FWD-001', FWDTXT) +
-        camtEntry('2', '253000000.00', 'VND', 'DBIT', D60, 'SIMA-20260830-0005', 'SPOT-D60', 'Spot USD purchase')) +
-      camtStmt('STMT-B-USD-0915', 'SIMB-USD-0001', 'USD', 'SIM-BANK-B', '0.00', '0.00', D75,
-        camtEntry('1', '50000.00', 'USD', 'CRDT', D75, 'SIMB-20260914-0001', 'INV-001', RCPT) +
-        camtEntry('2', '50000.00', 'USD', 'DBIT', D75, 'SIMB-20260914-0002', 'CONV-D75', 'USD conversion 50,000 at 25,200')) +
-      camtStmt('STMT-B-VND-0915', 'SIMB-VND-0001', 'VND', 'SIM-BANK-B', '2000000000.00', closeBVnd, D75,
-        camtEntry('1', convVnd, 'VND', 'CRDT', D75, 'SIMB-20260914-0003', 'CONV-D75', 'USD conversion 50,000 at 25,200') +
-        camtEntry('2', '1000000.00', 'VND', 'DBIT', D75, 'SIMB-20260914-0004', 'FEE-D75', feeText)));
+    return set(postingError ? 'SIM-CAMT053-20260915-001' : 'SIM-CAMT053-20260915-A01', postingError ? 'REF-POSTING case.' : 'Path A (spot cover).', [
+      stmt('STMT-A-USD-0915', 'SIMA-USD-0001', 'USD', 'SIM-BANK-A', '0.00', '0.00', D75, [
+        e('1', '50000.00', 'CRDT', D60, 'SIMA-20260830-0001', 'INV-001', RCPT),
+        e('2', '60000.00', 'DBIT', D60, 'SIMA-20260830-0002', 'FWD-001', FWDTXT),
+        e('3', '10000.00', 'CRDT', D60, 'SIMA-20260830-0003', 'SPOT-D60', 'Spot USD purchase')]),
+      stmt('STMT-A-VND-0915', 'SIMA-VND-0001', 'VND', 'SIM-BANK-A', '5000000000.00', '6289000000.00', D75, [
+        e('1', '1542000000.00', 'CRDT', D60, 'SIMA-20260830-0004', 'FWD-001', FWDTXT),
+        e('2', '253000000.00', 'DBIT', D60, 'SIMA-20260830-0005', 'SPOT-D60', 'Spot USD purchase')]),
+      stmt('STMT-B-USD-0915', 'SIMB-USD-0001', 'USD', 'SIM-BANK-B', '0.00', '0.00', D75, [
+        e('1', '50000.00', 'CRDT', D75, 'SIMB-20260914-0001', 'INV-001', RCPT),
+        e('2', '50000.00', 'DBIT', D75, 'SIMB-20260914-0002', 'CONV-D75', 'USD conversion 50,000 at 25,200')]),
+      stmt('STMT-B-VND-0915', 'SIMB-VND-0001', 'VND', 'SIM-BANK-B', '2000000000.00', closeBVnd, D75, [
+        e('1', convVnd, 'CRDT', D75, 'SIMB-20260914-0003', 'CONV-D75', 'USD conversion 50,000 at 25,200'),
+        e('2', '1000000.00', 'DBIT', D75, 'SIMB-20260914-0004', 'FEE-D75', feeText)])
+    ]);
   }
   // Path B (term-change swap at SIM-BANK-A): near leg buy 10,000 Day 60 at 25,300; far leg sell 10,000 Day 75 at 25,340
   // (funded by a USD 10,000 transfer from SIM-BANK-B); 40,000 converted at SIM-BANK-B Day 75 at 25,200.
-  function camtPathB() {
-    return camtDoc('SIM-CAMT053-20260915-B01', 'Path B (term-change swap).',
-      camtStmt('STMT-A-USD-0915', 'SIMA-USD-0001', 'USD', 'SIM-BANK-A', '0.00', '0.00', D75,
-        camtEntry('1', '50000.00', 'USD', 'CRDT', D60, 'SIMA-20260830-0001', 'INV-001', RCPT) +
-        camtEntry('2', '60000.00', 'USD', 'DBIT', D60, 'SIMA-20260830-0002', 'FWD-001', FWDTXT) +
-        camtEntry('3', '10000.00', 'USD', 'CRDT', D60, 'SIMA-20260830-0003', 'SWAP-NEAR-D60', 'FX swap near leg (buy USD)') +
-        camtEntry('4', '10000.00', 'USD', 'CRDT', D75, 'SIMA-20260914-0001', 'TRF-D75', 'Transfer from SIM-BANK-B for swap far leg') +
-        camtEntry('5', '10000.00', 'USD', 'DBIT', D75, 'SIMA-20260914-0002', 'SWAP-FAR-D75', 'FX swap far leg (sell USD)')) +
-      camtStmt('STMT-A-VND-0915', 'SIMA-VND-0001', 'VND', 'SIM-BANK-A', '5000000000.00', '6542400000.00', D75,
-        camtEntry('1', '1542000000.00', 'VND', 'CRDT', D60, 'SIMA-20260830-0004', 'FWD-001', FWDTXT) +
-        camtEntry('2', '253000000.00', 'VND', 'DBIT', D60, 'SIMA-20260830-0005', 'SWAP-NEAR-D60', 'FX swap near leg (buy USD)') +
-        camtEntry('3', '253400000.00', 'VND', 'CRDT', D75, 'SIMA-20260914-0003', 'SWAP-FAR-D75', 'FX swap far leg (sell USD)')) +
-      camtStmt('STMT-B-USD-0915', 'SIMB-USD-0001', 'USD', 'SIM-BANK-B', '0.00', '0.00', D75,
-        camtEntry('1', '50000.00', 'USD', 'CRDT', D75, 'SIMB-20260914-0001', 'INV-001', RCPT) +
-        camtEntry('2', '10000.00', 'USD', 'DBIT', D75, 'SIMB-20260914-0002', 'TRF-D75', 'Transfer to SIM-BANK-A for swap far leg') +
-        camtEntry('3', '40000.00', 'USD', 'DBIT', D75, 'SIMB-20260914-0003', 'CONV-D75', 'USD conversion 40,000 at 25,200')) +
-      camtStmt('STMT-B-VND-0915', 'SIMB-VND-0001', 'VND', 'SIM-BANK-B', '2000000000.00', '3007000000.00', D75,
-        camtEntry('1', '1008000000.00', 'VND', 'CRDT', D75, 'SIMB-20260914-0004', 'CONV-D75', 'USD conversion 40,000 at 25,200') +
-        camtEntry('2', '1000000.00', 'VND', 'DBIT', D75, 'SIMB-20260914-0005', 'FEE-D75', 'Account service charge')));
+  function setPathB() {
+    return set('SIM-CAMT053-20260915-B01', 'Path B (term-change swap).', [
+      stmt('STMT-A-USD-0915', 'SIMA-USD-0001', 'USD', 'SIM-BANK-A', '0.00', '0.00', D75, [
+        e('1', '50000.00', 'CRDT', D60, 'SIMA-20260830-0001', 'INV-001', RCPT),
+        e('2', '60000.00', 'DBIT', D60, 'SIMA-20260830-0002', 'FWD-001', FWDTXT),
+        e('3', '10000.00', 'CRDT', D60, 'SIMA-20260830-0003', 'SWAP-NEAR-D60', 'FX swap near leg (buy USD)'),
+        e('4', '10000.00', 'CRDT', D75, 'SIMA-20260914-0001', 'TRF-D75', 'Transfer from SIM-BANK-B for swap far leg'),
+        e('5', '10000.00', 'DBIT', D75, 'SIMA-20260914-0002', 'SWAP-FAR-D75', 'FX swap far leg (sell USD)')]),
+      stmt('STMT-A-VND-0915', 'SIMA-VND-0001', 'VND', 'SIM-BANK-A', '5000000000.00', '6542400000.00', D75, [
+        e('1', '1542000000.00', 'CRDT', D60, 'SIMA-20260830-0004', 'FWD-001', FWDTXT),
+        e('2', '253000000.00', 'DBIT', D60, 'SIMA-20260830-0005', 'SWAP-NEAR-D60', 'FX swap near leg (buy USD)'),
+        e('3', '253400000.00', 'CRDT', D75, 'SIMA-20260914-0003', 'SWAP-FAR-D75', 'FX swap far leg (sell USD)')]),
+      stmt('STMT-B-USD-0915', 'SIMB-USD-0001', 'USD', 'SIM-BANK-B', '0.00', '0.00', D75, [
+        e('1', '50000.00', 'CRDT', D75, 'SIMB-20260914-0001', 'INV-001', RCPT),
+        e('2', '10000.00', 'DBIT', D75, 'SIMB-20260914-0002', 'TRF-D75', 'Transfer to SIM-BANK-A for swap far leg'),
+        e('3', '40000.00', 'DBIT', D75, 'SIMB-20260914-0003', 'CONV-D75', 'USD conversion 40,000 at 25,200')]),
+      stmt('STMT-B-VND-0915', 'SIMB-VND-0001', 'VND', 'SIM-BANK-B', '2000000000.00', '3007000000.00', D75, [
+        e('1', '1008000000.00', 'CRDT', D75, 'SIMB-20260914-0004', 'CONV-D75', 'USD conversion 40,000 at 25,200'),
+        e('2', '1000000.00', 'DBIT', D75, 'SIMB-20260914-0005', 'FEE-D75', 'Account service charge')])
+    ]);
   }
   // REF0 (no delay): 100,000 received Day 60 at SIM-BANK-A, 60,000 delivered on FWD-001, 40,000 converted at 25,280.
-  function camtNoDelay() {
-    return camtDoc('SIM-CAMT053-20260831-001', 'No delay (REF0).',
-      camtStmt('STMT-A-USD-0831', 'SIMA-USD-0001', 'USD', 'SIM-BANK-A', '0.00', '0.00', D60,
-        camtEntry('1', '100000.00', 'USD', 'CRDT', D60, 'SIMA-20260830-0001', 'INV-001', RCPT) +
-        camtEntry('2', '60000.00', 'USD', 'DBIT', D60, 'SIMA-20260830-0002', 'FWD-001', FWDTXT) +
-        camtEntry('3', '40000.00', 'USD', 'DBIT', D60, 'SIMA-20260830-0003', 'CONV-D60', 'USD conversion 40,000 at 25,280')) +
-      camtStmt('STMT-A-VND-0831', 'SIMA-VND-0001', 'VND', 'SIM-BANK-A', '5000000000.00', '7552200000.00', D60,
-        camtEntry('1', '1542000000.00', 'VND', 'CRDT', D60, 'SIMA-20260830-0004', 'FWD-001', FWDTXT) +
-        camtEntry('2', '1011200000.00', 'VND', 'CRDT', D60, 'SIMA-20260830-0005', 'CONV-D60', 'USD conversion 40,000 at 25,280') +
-        camtEntry('3', '1000000.00', 'VND', 'DBIT', D60, 'SIMA-20260830-0006', 'FEE-D60', 'Account service charge')));
+  // SIM-BANK-B has no activity: its accounts appear with opening = closing balance.
+  function setNoDelay() {
+    return set('SIM-CAMT053-20260831-001', 'No delay (REF0).', [
+      stmt('STMT-A-USD-0831', 'SIMA-USD-0001', 'USD', 'SIM-BANK-A', '0.00', '0.00', D60, [
+        e('1', '100000.00', 'CRDT', D60, 'SIMA-20260830-0001', 'INV-001', RCPT),
+        e('2', '60000.00', 'DBIT', D60, 'SIMA-20260830-0002', 'FWD-001', FWDTXT),
+        e('3', '40000.00', 'DBIT', D60, 'SIMA-20260830-0003', 'CONV-D60', 'USD conversion 40,000 at 25,280')]),
+      stmt('STMT-A-VND-0831', 'SIMA-VND-0001', 'VND', 'SIM-BANK-A', '5000000000.00', '7552200000.00', D60, [
+        e('1', '1542000000.00', 'CRDT', D60, 'SIMA-20260830-0004', 'FWD-001', FWDTXT),
+        e('2', '1011200000.00', 'CRDT', D60, 'SIMA-20260830-0005', 'CONV-D60', 'USD conversion 40,000 at 25,280'),
+        e('3', '1000000.00', 'DBIT', D60, 'SIMA-20260830-0006', 'FEE-D60', 'Account service charge')])
+    ]);
   }
-  var SAMPLE_CAMT053 = { A: camtPathA(false), B: camtPathB(), NONE: camtNoDelay(), 'REF-POSTING': camtPathA(true) };
+  var STATEMENT_SETS = { A: setPathA(false), B: setPathB(), NONE: setNoDelay(), 'REF-POSTING': setPathA(true) };
+  // Accounts and opening balances before any Day 60–75 activity (the Day-45 picture every bank feed starts from).
+  var ACCOUNTS = [
+    { bank: 'SIM-BANK-A', account: 'SIMA-USD-0001', ccy: 'USD', open: '0.00' },
+    { bank: 'SIM-BANK-A', account: 'SIMA-VND-0001', ccy: 'VND', open: '5000000000.00' },
+    { bank: 'SIM-BANK-B', account: 'SIMB-USD-0001', ccy: 'USD', open: '0.00' },
+    { bank: 'SIM-BANK-B', account: 'SIMB-VND-0001', ccy: 'VND', open: '2000000000.00' }
+  ];
+  var SAMPLE_CAMT053 = {};
+  Object.keys(STATEMENT_SETS).forEach(function (k) { SAMPLE_CAMT053[k] = camtDoc(STATEMENT_SETS[k]); });
   // Which statement sample fits the dataset: its own (REF-POSTING), else the settlement path (null = no path chosen yet).
   function statementSampleKey(d, path) {
     if (d.statementSample) return d.statementSample;
@@ -297,6 +320,7 @@
     BANKS: ['SIM-BANK-A', 'SIM-BANK-B'],
     CALENDAR_BASE_UTC: BASE_UTC,
     samples: samples,
+    STATEMENT_SETS: STATEMENT_SETS, ACCOUNTS: ACCOUNTS, STATEMENT_CREATED: STATEMENT_CREATED,
     BANNER: 'Synthetic data – decision support only – no trading, payments or advice',
     statementSampleKey: statementSampleKey,
     ts: ts, dayDate: dayDate, decisionStamp: decisionStamp, sentLabel: sentLabel,

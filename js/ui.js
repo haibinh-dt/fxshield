@@ -4,7 +4,7 @@
 // chart geometry (pixel heights / bar positions), which is never displayed as a number.
 (function () {
   'use strict';
-  var E = window.FXEngine, D = window.FXData, fmt = E.fmt;
+  var E = window.FXEngine, D = window.FXData, OA = window.FXOpenAPI, CH = window.FXChat, fmt = E.fmt;
   var STORE_KEY = 'fxshield.state.v1';
 
   var SCREENS = [
@@ -18,17 +18,18 @@
   ];
   var ACCESS = {
     ACCOUNTANT: ['dashboard', 'import', 'exposure', 'banks', 'settlement', 'exceptions', 'audit'],
-    CFO: ['dashboard', 'exposure', 'settlement', 'audit'],
-    BANK: []
+    CFO: ['dashboard', 'exposure', 'settlement', 'audit']
   };
-  var ROLE_LABEL = { ACCOUNTANT: 'Treasury accountant', CFO: 'CFO', BANK: 'Partner bank (simulated)' };
-  var ACTOR = { ACCOUNTANT: 'acc-01', CFO: 'cfo-01', BANK: 'bank-sim' };
+  // No bank role: the bank is represented by its own system (bank-portal.html), not by a user of FXShield.
+  var ROLE_LABEL = { ACCOUNTANT: 'Treasury accountant', CFO: 'CFO' };
+  var ACTOR = { ACCOUNTANT: 'acc-01', CFO: 'cfo-01' };
   var PATH_LABEL = { A: 'Path A – spot cover (no action)', B: 'Path B – term-change swap via bank', NONE: 'No mismatch – standard settlement' };
   var DEFAULT_CALC = { horizon: '3m', level: 'bad', lossLimitM: '40', forwardRate: '', stressedOverride: '', deliverableOverride: '' };
 
   // ---------------------------------------------------------------- state + storage
   var storageOk = true;
   var state = load();
+  if (!ACCESS[state.role]) { state.role = 'ACCOUNTANT'; save(); } // e.g. a saved "Partner bank" role from an older version
 
   function load() {
     try {
@@ -115,25 +116,22 @@
     document.getElementById('sel-dataset').value = state.datasetId;
     document.getElementById('sel-role').value = state.role;
     document.getElementById('asof').textContent = 'As of Day ' + s.data.asOf.day + ' · ' + s.data.entity;
-    if (state.role !== 'BANK' && !canSee(state.screen)) state.screen = 'dashboard';
+    if (!canSee(state.screen)) state.screen = 'dashboard';
     renderNav();
     var main = document.getElementById('main');
-    if (state.role === 'BANK') { main.innerHTML = bankRoleView(); return; }
     var a = view();
     var html = {
       dashboard: dashboardView, import: importView, exposure: exposureView,
-      banks: function () { return placeholderView(4); }, settlement: settlementView, exceptions: exceptionsView, audit: auditView
+      banks: banksView, settlement: settlementView, exceptions: exceptionsView, audit: auditView
     }[state.screen](a);
+    html = portalNoticeHtml() + html;
     if (!storageOk) html = '<div class="note">Browser storage is unavailable: changes will be lost when the page closes.</div>' + html;
     main.innerHTML = html;
     if (state.screen === 'exposure') renderCalcResult();
+    renderChat();
   }
   function renderNav() {
     var nav = document.getElementById('nav');
-    if (state.role === 'BANK') {
-      nav.innerHTML = '<div class="role-note">Partner bank role: FXShield screens are not shown to the bank.</div>';
-      return;
-    }
     nav.innerHTML = SCREENS.filter(function (x) { return canSee(x.id); }).map(function (x) {
       return '<button type="button" data-action="nav" data-screen="' + x.id + '" class="' + (state.screen === x.id ? 'active' : '') + '">' +
         '<span class="num">' + x.n + '</span>' + esc(x.label) + '</button>';
@@ -155,9 +153,11 @@
       kpi('Open exceptions', String(k.openExceptions), k.highExceptions + ' HIGH', k.highExceptions > 0),
       k.outcomeVnd == null
         ? kpi('Projected VND outcome', 'Pending', k.status === 'AWAITING_DECISION' ? 'Awaiting CFO decision' : esc(k.status))
+        : (k.swapConfirmationMissing
+          ? kpi('Bank-recorded VND', vndM(k.outcomeVnd), 'swap confirmation missing · vs budget ' + fmt.signedM(k.varianceVnd) + 'm', true)
         : (k.pendingBankConfirmation
           ? kpi('Projected VND outcome', vndM(k.outcomeVnd), 'Path ' + a.path + ', pending bank confirmation · vs budget ' + fmt.signedM(k.varianceVnd) + 'm')
-          : kpi(outcomeLabel, vndM(k.outcomeVnd), 'vs budget ' + fmt.signedM(k.varianceVnd) + 'm · ' + (a.path === 'NONE' ? 'standard' : 'Path ' + a.path)))
+          : kpi(outcomeLabel, vndM(k.outcomeVnd), 'vs budget ' + fmt.signedM(k.varianceVnd) + 'm · ' + (a.path === 'NONE' ? 'standard' : 'Path ' + a.path))))
     ];
     var open = a.exceptions.filter(isOpen);
     var top = open.slice(0, 3);
@@ -172,7 +172,8 @@
           (state.role === 'ACCOUNTANT' && open.length ? '<button type="button" class="btn btn-ghost btn-sm" data-action="nav" data-screen="exceptions">All exceptions</button>' : '') +
         '</div>' +
       '</div>' +
-      approvalsPanel(a);
+      approvalsPanel(a) +
+      (state.role === 'CFO' ? bankPlatformCard() : '');
   }
   function kpi(label, value, sub, alert) {
     return '<div class="kpi' + (alert ? ' alert' : '') + '"><div class="k-label">' + esc(label) + '</div>' +
@@ -224,10 +225,16 @@
             : '<div class="note">Waiting for the CFO. Switch role to CFO to decide.</div>') +
           '<div class="note">Numbers only. FXShield does not choose for you; the CFO decides. Path B is requested on the bank\'s own platform – FXShield does not execute trades.</div></div>');
       } else {
-        var pend = a.kpis.pendingBankConfirmation;
+        var pend = a.kpis.pendingBankConfirmation, missing = a.kpis.swapConfirmationMissing;
+        var swaps = s.data.swapConfirmations || [];
         items.push('<div class="approval' + (pend ? ' pending' : '') + '"><div class="ex-head">' + badge('DECIDED', 'ok') +
           (pend ? statusBadge('AWAITING_BANK_CONFIRMATION') : '') + '<span class="ex-title">' + esc(PATH_LABEL[s.choice]) + '</span></div>' +
-          (pend ? '<div class="ex-msg">Projected ' + vndM(a.kpis.outcomeVnd) + ' – Path B, pending bank confirmation. The mismatch stays open until a matching swap confirmation is imported.</div>' : '') +
+          (missing ? '<div class="ex-msg"><b>Bank-recorded ' + vndM(a.kpis.outcomeVnd) + ' – swap confirmation missing.</b> The bank posted the swap legs, but only a validated confirmation from the bank platform closes the mismatch.</div>'
+            : (pend ? '<div class="ex-msg">Projected ' + vndM(a.kpis.outcomeVnd) + ' – Path B, pending bank confirmation. The mismatch stays open until a matching swap confirmation is received from the bank platform.</div>' : '')) +
+          swaps.map(function (c) {
+            return '<div class="ex-msg">' + badge('CONFIRMED', 'ok') + ' Swap confirmation <b>' + esc(c.id) + '</b> (' + esc(c.bank) + ', dealer ref ' + esc(c.dealerRef) + '): buy ' +
+              usd(c.usd) + ' ' + day(c.nearDay) + ' @ ' + rate(c.nearRate) + ', sell ' + day(c.farDay) + ' @ ' + rate(c.farRate) + ' – validated and recorded.</div>';
+          }).join('') +
           '<div class="ex-meta">Chosen by CFO: ' + when(s.choiceAt) + ' · settlement uses this path (' + vndM(a.kpis.outcomeVnd) + ')</div></div>');
       }
     }
@@ -419,11 +426,14 @@
         '<td class="r">' + (c.diffVnd == null ? '–' : fmt.signedM(c.diffVnd)) + '</td><td>' + badge(c.status) + '</td>' +
         '<td class="small">' + esc(c.description || '') + '</td></tr>';
     }).join('');
-    var checks = a.exceptions.filter(function (e) { return e.type === 'POSTING_DIFFERENCE' || e.type === 'FEE_REVIEW'; });
-    var pendingNote = a.kpis.pendingBankConfirmation
+    var checks = a.exceptions.filter(function (e) { return e.type === 'POSTING_DIFFERENCE' || e.type === 'FEE_REVIEW' || e.type === 'SWAP_POSTED_WITHOUT_CONFIRMATION'; });
+    var pendingNote = a.kpis.swapConfirmationMissing
+      ? '<div class="card"><div class="ex-head">' + badge('Swap confirmation missing', 'bad') + '<span>Bank-recorded ' + vndM(a.kpis.outcomeVnd) +
+        ' – swap confirmation missing. The postings match, but the case stays open until a validated swap confirmation is received.</span></div></div>'
+      : a.kpis.pendingBankConfirmation
       ? '<div class="card"><div class="ex-head">' + badge('Projected (pending confirmation)', 'warn') + '<span>Projected ' + vndM(a.kpis.outcomeVnd) +
         ' – Path B, pending bank confirmation. Swap requested from the bank; numbers become final when the swap confirmation is imported.</span></div></div>' : '';
-    return head + '<p class="lede">' + esc(PATH_LABEL[a.path]) + (a.kpis.pendingBankConfirmation ? ' · Projected (pending confirmation)' : '') +
+    return head + '<p class="lede">' + esc(PATH_LABEL[a.path]) + (a.kpis.swapConfirmationMissing ? ' · Bank-recorded – swap confirmation missing' : (a.kpis.pendingBankConfirmation ? ' · Projected (pending confirmation)' : '')) +
       (slice().choiceAt && !slice().data.settledPath ? ' · chosen by CFO: ' + when(slice().choiceAt) : '') + '</p>' + pendingNote +
       '<div class="card"><div class="card-head"><h2>Matching</h2><div>' + source + '</div></div>' +
         '<div class="table-wrap"><table><tr><th>Leg / charge</th><th>Type</th><th>Bank</th><th>Day</th><th class="r">USD</th><th class="r">Rate</th>' +
@@ -475,6 +485,8 @@
       '<div class="ex-msg">' + esc(e.message) + '</div>' +
       (compact ? '' : '<div class="ex-action">Next step: ' + esc(e.action) + '</div>') +
       (canSend ? '<div class="btn-row"><button type="button" class="btn btn-ghost btn-sm" data-action="send-exception" data-id="' + esc(e.id) + '">Send to CFO</button></div>' : '') +
+      (e.type === 'LIQUIDITY_SHORTFALL' && e.status !== 'RESOLVED' && !e.linkedTo && state.role === 'ACCOUNTANT' && !!OA.handoffPayload(s.data, { choice: s.choice })
+        ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-action="open-portal" data-from="shortfall">Request term-change swap on SIM-BANK platform</button></div>' : '') +
       '</div>';
   }
   function exceptionsView(a) {
@@ -517,7 +529,7 @@
     { kind: 'erp', title: 'ERP AR/AP payment schedule', format: 'CSV', accept: '.csv,text/csv', sample: 'erpCsv', sampleName: 'sample-erp-ar-ap.csv',
       desc: 'Invoices and payment schedules exported from the ERP. Headers may be in Vietnamese or any order: FXShield suggests the mapping.' },
     { kind: 'forward', title: 'Forward confirmations', format: 'JSON', accept: '.json,application/json', sample: 'forwardsJson', sampleName: 'sample-forward-confirmations.json',
-      desc: 'Confirmations exported from the banks\' platforms – validation only. The sample adds no hedge: new hedges enter through the bank platform (Prompt 4).' },
+      desc: 'Confirmations exported from the banks\' platforms – validation only; the sample adds no hedge. Also accepts a confirmation downloaded from the SIM-BANK platform (.json): it is validated and recorded like one sent back by the platform.' },
     { kind: 'camt', title: 'Bank statement', format: 'ISO 20022 camt.053 XML', accept: '.xml,text/xml,application/xml', sample: 'camt053', sampleName: 'sample-camt053.xml',
       desc: 'End-of-day statement per account (account, currency, booking/value date, amount, credit/debit, reference). Becomes bank postings for matching. The sample follows the CFO\'s chosen path.' }
   ];
@@ -525,7 +537,7 @@
   function sourceOf(kind) { return SOURCES.filter(function (x) { return x.kind === kind; })[0]; }
 
   function handleImportText(kind, text, fileName) {
-    importResult = null;
+    importResult = null; confirmResult = null;
     stage = { kind: kind, fileName: fileName, error: null };
     if (kind === 'erp') {
       var p = IM.parseCsv(text);
@@ -538,6 +550,14 @@
       stage.savedAt = saved ? saved.at : null;
       if (stage.approved) runImportValidation();
     } else if (kind === 'forward') {
+      // A single confirmation downloaded from the SIM-BANK platform takes the same route as one sent back by the platform.
+      var one = null;
+      try { one = JSON.parse(String(text).replace(/^\uFEFF/, '')); } catch (e) { one = null; }
+      if (one && typeof one === 'object' && !Array.isArray(one) && one.simulated === true) {
+        stage = null; confirmResult = null;
+        handleConfirmation(one, 'file', fileName);
+        return;
+      }
       var j = IM.parseForwardsJson(text);
       if (!j.ok) { stage.error = j.error; return; }
       stage.records = j.records; runImportValidation();
@@ -603,6 +623,7 @@
     var html = '<h1>Import &amp; mapping</h1><p class="lede">Load the sample files or your own. Every source goes through the same validation layer ' +
       '(schema, types, currency, entity, duplicates, totals) before anything is imported. Imports are written to the audit log.</p>';
     if (importResult) html += '<div class="result-ok" style="margin-bottom:16px">' + esc(importResult) + '</div>';
+    if (confirmResult) html += '<div class="' + (confirmResult.ok ? 'result-ok' : 'result-bad') + '" style="margin-bottom:16px">' + esc(confirmResult.text) + '</div>';
     html += '<div class="grid-3">' + SOURCES.map(function (src) {
       return '<div class="card source' + (stage && stage.kind === src.kind ? ' active' : '') + '"><div class="card-head"><h2>' + esc(src.title) + '</h2>' +
         badge(src.format, 'type') + '</div><p class="muted small">' + esc(src.desc) + '</p><div class="btn-row">' +
@@ -720,18 +741,254 @@
       (raw.description ? ' · <span class="muted">' + esc(raw.description) + '</span>' : '');
   }
 
-  // ---------------------------------------------------------------- placeholders + bank role
-  function placeholderView(n) {
-    var x = SCREENS.filter(function (sc) { return sc.n === n; })[0];
-    return '<h1>' + esc(x.label) + '</h1><div class="card placeholder">Screen ' + n + ' – ' + esc(x.label) + ' is built in a later prompt.</div>';
+  // ---------------------------------------------------------------- 4 Bank connections (Open API, simulated)
+  // Consent, mocked responses, validation and merging all happen in FXOpenAPI / FXImport / FXEngine (pure).
+  var pendingConsent = null;   // consent request shown for approval (in memory only)
+  var bankResult = null;       // message after the last feed / revoke
+  var portalWin = null;        // the bank platform window FXShield opened (only its messages are accepted)
+  var portalNotice = null;     // { url, blocked, product, usd, nearDay, farDay } or { error }
+  var confirmResult = null;    // { ok, text } after the last confirmation received
+
+  function feedState() {
+    var s = slice();
+    if (!s.feedScenario) s.feedScenario = 'AS_SCHEDULED';
+    if (!s.feedResponses) s.feedResponses = {};
+    return s;
   }
-  function bankRoleView() {
-    return '<div class="card bank-card"><h1>Partner bank (simulated)</h1>' +
-      '<p>SIM-BANK-A and SIM-BANK-B own and run their own trading platform. Quotes, forward and swap deals, and confirmations are made there, under the bank\'s own controls.</p>' +
-      '<p>FXShield does not execute trades, move money or hold funds. It only reads confirmations and postings that the company shares, and records the company\'s decisions.</p>' +
-      '<div class="btn-row"><button type="button" class="btn" disabled title="Available in Prompt 4">Open SIM-BANK trading platform</button></div>' +
-      '<div class="note">The simulated bank portal opens in a separate window once it is built (Prompt 4).</div></div>';
+  function banksView(a) {
+    var s = feedState(), d = s.data, dayNow = d.asOf.day;
+    var html = '<h1>Bank connections (Open API, simulated)</h1><p class="lede">FXShield reads consented, read-only data from the banks\' Open APIs ' +
+      '(simulated). It never holds bank credentials, never initiates payments and never sends orders: dealing happens inside the bank\'s own channel.</p>';
+    if (bankResult) html += '<div class="result-ok" style="margin-bottom:16px">' + esc(bankResult) + '</div>';
+    if (pendingConsent) html += consentCard(pendingConsent);
+    var rows = D.BANKS.map(function (bank) {
+      var c = (d.consents || {})[bank], st = OA.consentStatus(c, dayNow), f = (d.feeds || {})[bank];
+      var actions = st === 'CONNECTED'
+        ? '<button type="button" class="btn btn-sm" data-action="refresh-feed" data-bank="' + bank + '">Refresh feed</button> ' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-action="revoke-bank" data-bank="' + bank + '">Revoke</button>'
+        : '<button type="button" class="btn btn-sm" data-action="connect-bank" data-bank="' + bank + '">Connect</button>';
+      return '<tr><td><b>' + esc(bank) + '</b></td><td>' + statusBadge(st) + '</td><td class="mono">' + esc(c ? c.consentId : '–') + '</td>' +
+        '<td class="small">' + (c ? esc(c.scopes.length + ' read-only scopes') : '–') + '</td>' +
+        '<td>' + (c ? day(c.expiresDay) + ' <span class="muted small">(' + esc(D.dayDate(c.expiresDay)) + ')</span>' : '–') + '</td>' +
+        '<td class="small">' + (f ? 'Through ' + day(f.observedThroughDay) + ' · ' + f.transactions + ' transactions' + (f.scenario !== 'AS_SCHEDULED' ? ' · ' + badge('TEST SCENARIO', 'warn') : '') : '–') + '</td>' +
+        '<td>' + actions + '</td></tr>';
+    }).join('');
+    html += '<div class="card"><div class="card-head"><h2>Partner banks</h2><span class="muted small">Status: Not connected / Connected / Revoked / Expired</span></div>' +
+      '<div class="table-wrap"><table><tr><th>Bank</th><th>Status</th><th>Consent</th><th>Scopes</th><th>Expires</th><th>Last feed</th><th></th></tr>' + rows + '</table></div>' +
+      '<label class="field" style="max-width:520px;margin-top:10px">Feed scenario for the next Connect / Refresh (synthetic)<select id="sel-feed-scenario">' +
+        OA.FEED_SCENARIOS.map(function (x) { return '<option value="' + x.id + '"' + (x.id === s.feedScenario ? ' selected' : '') + '>' + esc(x.label) + '</option>'; }).join('') +
+      '</select></label>' +
+      '<div class="note">The feed follows the settlement path, like the statement sample. While the Day-60 mismatch has no path, the banks show the as-of-day picture ' +
+      '(balances only). Once a path is chosen (or the dataset is already settled), they show Day 60–75 activity up to Day 76. After the CFO decides, click Refresh feed. ' +
+      'Every response passes the same validation layer as file imports.</div></div>';
+    html += balancesCard(d) + receiptsCard(d) + feedChecksCard(a, s) + quotesCard(d) + bankPlatformCard();
+    return html;
   }
+  function consentCard(c) {
+    return '<div class="card consent"><div class="card-head"><h2>Consent request – ' + esc(c.bank) + '</h2>' + badge('READ-ONLY', 'info') + '</div>' +
+      '<p>FXShield asks ' + esc(c.bank) + ' for access to ' + esc(c.entity) + '\'s data. You approve inside the bank\'s own app (simulated); ' +
+      'FXShield only receives the consent id and never sees your bank sign-in details.</p>' +
+      '<ul class="scopes">' + OA.SCOPES.map(function (x) { return '<li>' + esc(x.label) + '</li>'; }).join('') + '</ul>' +
+      '<p><b>read-only – no payment initiation</b> · Expires ' + day(c.expiresDay) + ' (' + esc(D.dayDate(c.expiresDay)) + '), ' + OA.CONSENT_DAYS +
+      ' days from ' + day(c.requestedDay) + ' · consent id <span class="mono">' + esc(c.consentId) + '</span></p>' +
+      '<div class="note">Scopes modelled on the basic Open API service catalogue of Circular 64/2024/TT-NHNN. You can revoke at any time; revoking deletes this bank\'s data from FXShield.</div>' +
+      '<div class="btn-row"><button type="button" class="btn" data-action="approve-consent">Approve</button>' +
+      '<button type="button" class="btn btn-ghost" data-action="cancel-consent">Cancel</button></div></div>';
+  }
+  function balancesCard(d) {
+    var b = OA.balances(d), fed = d.feeds || {};
+    var missing = D.BANKS.filter(function (x) { return !fed[x]; });
+    return '<div class="card"><div class="card-head"><h2>Balances across banks</h2><span class="muted small">From connected feeds; used as opening balances for the USD ladder</span></div>' +
+      (b.rows.length ? '<div class="table-wrap"><table><tr><th>Bank</th><th>Account</th><th>Ccy</th><th class="r">Balance</th><th>As of</th></tr>' +
+        b.rows.map(function (r) {
+          return '<tr><td>' + esc(r.bank) + '</td><td class="mono">' + esc(r.accountId) + '</td><td>' + esc(r.currency) + '</td>' +
+            '<td class="r">' + (r.currency === 'USD' ? usd(r.balance) : vndM(r.balance)) + '</td><td>' + day(r.balanceDay) + '</td></tr>';
+        }).join('') +
+        '<tr class="total"><td colspan="3"><b>Total</b></td><td class="r"><b>' + usd(b.totals.USD) + '<br>' + vndM(b.totals.VND) + '</b></td><td></td></tr></table></div>'
+        : '<p class="muted">No bank connected yet.</p>') +
+      (missing.length ? '<div class="note">Not connected: ' + esc(missing.join(', ')) + ' – the ladder uses the ERP balance for ' + (missing.length > 1 ? 'these banks' : 'this bank') + '.</div>' : '') + '</div>';
+  }
+  function receiptsCard(d) {
+    var rm = E.receiptMatches(d);
+    return '<div class="card"><div class="card-head"><h2>Receivable matching</h2><span class="muted small">Scheduled USD receipts vs bank transactions (reference = invoice)</span></div>' +
+      '<div class="table-wrap"><table><tr><th>Schedule line</th><th>Invoice</th><th>Bank</th><th>Due</th><th class="r">Expected</th><th class="r">Received</th><th>Status</th><th>Bank data through</th><th>Postings</th></tr>' +
+      rm.map(function (r) {
+        return '<tr class="' + (r.status === 'MISSING' ? 'row-diff' : '') + '"><td class="mono">' + esc(r.scheduleId) + '</td><td>' + esc(r.obligationId) + '</td><td>' + esc(r.bank || 'any') + '</td>' +
+          '<td>' + day(r.day) + '</td><td class="r">' + usd(r.usd) + '</td><td class="r">' + usd(r.receivedUsd) + '</td><td>' + statusBadge(r.status) + '</td>' +
+          '<td>' + day(r.observedThroughDay) + '</td><td class="mono small">' + esc(r.postingIds.join(', ') || '–') + '</td></tr>';
+      }).join('') + '</table></div>' +
+      '<div class="note">MISSING = due on or before the last day the bank data covers and not received → EXPECTED_RECEIPT_MISSING (HIGH). NOT_DUE = after that day. NOT_OBSERVED = no data from the receiving bank.</div></div>';
+  }
+  function feedChecksCard(a, s) {
+    var banks = Object.keys(s.data.feeds || {}).filter(function (b) { return s.feedResponses[b]; });
+    if (!banks.length) return '';
+    if (!a.settlement || !a.settlement.ok) {
+      return '<div class="card"><h2>Posting checks on the feed</h2><p class="muted">Posting checks need a settlement path: the CFO chooses Path A or Path B on the Dashboard.</p></div>';
+    }
+    var rows = [];
+    banks.forEach(function (b) { rows = rows.concat(OA.feedPostingChecks(a.settlement, s.feedResponses[b])); });
+    var ex = a.exceptions.filter(function (e) {
+      return (e.type === 'POSTING_DIFFERENCE' || e.type === 'FEE_REVIEW' || e.type === 'SWAP_POSTED_WITHOUT_CONFIRMATION') && banks.indexOf(e.bank) >= 0;
+    });
+    return '<div class="card"><div class="card-head"><h2>Posting checks on the feed</h2><span class="muted small">VND posted in the feed vs rate × amount</span></div>' +
+      (rows.length ? '<div class="table-wrap"><table><tr><th>Ref</th><th>Bank</th><th>Day</th><th class="r">USD</th><th class="r">Rate</th><th class="r">Expected VND</th><th class="r">Feed VND</th><th class="r">Diff (m)</th><th>Status</th><th>Bank description</th></tr>' +
+        rows.map(function (c) {
+          return '<tr class="' + (c.status === 'DIFFERENCE' ? 'row-diff' : '') + '"><td class="mono">' + esc(c.ref) + '</td><td>' + esc(c.bank) + '</td><td>' + day(c.day) + '</td>' +
+            '<td class="r">' + (c.usd ? usd(c.usd) : '–') + '</td><td class="r">' + rate(c.rate) + '</td><td class="r">' + vndM(c.expectedVnd) + '</td>' +
+            '<td class="r">' + (c.postedVnd == null ? 'Missing' : vndM(c.postedVnd)) + '</td><td class="r">' + (c.diffVnd == null ? '–' : fmt.signedM(c.diffVnd)) + '</td>' +
+            '<td>' + badge(c.status) + '</td><td class="small">' + esc(c.description || '') + '</td></tr>';
+        }).join('') + '</table></div>' : '<p class="muted">The feed has no settlement legs yet.</p>') +
+      ex.map(function (e) { return exceptionCard(e, true); }).join('') + '</div>';
+  }
+  function quotesCard(d) {
+    var q = (d.rates || []).filter(function (r) { return r.use === 'api_quote'; });
+    if (!q.length) return '';
+    return '<div class="card"><h2>FX rate quotes (Open API rate query)</h2><div class="table-wrap"><table><tr><th>Quote</th><th>Bank</th><th>Type</th><th>For</th><th class="r">Rate</th><th>Value day</th><th>Timestamp</th></tr>' +
+      q.map(function (r) {
+        return '<tr><td class="mono">' + esc(r.id) + '</td><td>' + esc(r.bank) + '</td><td>' + badge(r.type.replace(/_/g, ' '), 'type') + '</td><td>' + esc(r.quotedUse || '') + '</td>' +
+          '<td class="r">' + rate(r.rate) + '</td><td>' + day(r.day) + '</td><td class="small">' + stamp(r.timestamp) + '</td></tr>';
+      }).join('') + '</table></div><div class="note">Quotes are information only; FXShield does not deal on them.</div></div>';
+  }
+
+  // ---------------------------------------------------------------- bank platform hand-off (separate window) + confirmations
+  function bankPlatformCard() {
+    var s = slice(), p = OA.handoffPayload(s.data, { choice: s.choice }), swaps = s.data.swapConfirmations || [];
+    return '<div class="card"><div class="card-head"><h2>Bank platform (simulated) and confirmations</h2>' + badge('SIMULATED', 'warn') + '</div>' +
+      '<p class="small">Deals are made on the bank\'s own platform (bank-portal.html, simulated). FXShield sends a deal request, then validates the confirmation that comes back ' +
+      '(signatory, tenor, rates, duplicates) before recording it.</p>' +
+      (p ? '<div class="btn-row"><button type="button" class="btn" data-action="open-portal" data-from="' + (state.role === 'CFO' ? 'cfo' : 'banks') + '">Open SIM-BANK platform</button>' +
+        '<span class="muted small">Request: term-change swap ' + usd(p.usd) + ', ' + day(p.nearDay) + ' → ' + day(p.farDay) + ' for ' + esc(p.obligationId) + '</span></div>'
+        : '<p class="muted small">Nothing to request: the bank platform is opened only for an open maturity mismatch (term-change swap).</p>') +
+      '<div class="note">Main path: the bank platform sends the confirmation straight back to FXShield (stands in for the bank\'s API). Fallback: in the bank platform click ' +
+      '"Download confirmation (.json)"; the Treasury accountant imports that file on screen 2 Import &amp; mapping → Forward confirmations. Both routes run the same checks.</div>' +
+      (confirmResult ? '<div class="' + (confirmResult.ok ? 'result-ok' : 'result-bad') + '" style="margin-top:10px">' + esc(confirmResult.text) + '</div>' : '') +
+      (swaps.length ? '<h3>Recorded confirmations</h3><div class="table-wrap"><table><tr><th>ID</th><th>Product</th><th>Bank</th><th>Dealer ref</th><th class="r">USD</th><th>Dates</th><th>Rates</th><th>Signatory</th></tr>' +
+        swaps.map(function (c) {
+          return '<tr><td class="mono">' + esc(c.id) + '</td><td>Term-change swap</td><td>' + esc(c.bank) + '</td><td class="mono">' + esc(c.dealerRef) + '</td><td class="r">' + usd(c.usd) + '</td>' +
+            '<td>' + day(c.nearDay) + ' → ' + day(c.farDay) + '</td><td>' + rate(c.nearRate) + ' / ' + rate(c.farRate) + '</td><td class="small">' + esc(c.authorisedSignatory) + '</td></tr>';
+        }).join('') + '</table></div>' : '') +
+      '</div>';
+  }
+  function portalNoticeHtml() {
+    if (!portalNotice) return '';
+    if (portalNotice.error) return '<div class="note portal-note">' + esc(portalNotice.error) + '</div>';
+    var what = 'term-change swap ' + usd(portalNotice.usd) + ', ' + day(portalNotice.nearDay) + ' → ' + day(portalNotice.farDay);
+    var dismiss = ' <button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-notice">Dismiss</button>';
+    if (portalNotice.blocked) {
+      return '<div class="card portal-note blocked"><b>Pop-up blocked.</b> The browser did not open the SIM-BANK platform window (' + esc(what) + '). ' +
+        'Allow pop-ups for this page and click again, or open it with this link: <a href="' + esc(portalNotice.url) + '" target="_blank">Open SIM-BANK platform (' + esc(portalNotice.url) + ')</a>. ' +
+        'A window opened from the link cannot send the confirmation back automatically: in the bank platform click "Download confirmation (.json)", then ' +
+        (state.role === 'CFO' ? 'the Treasury accountant imports the file' : 'import the file') + ' on screen 2 Import &amp; mapping → Forward confirmations (Choose file…). ' +
+        'It runs the same validation as a confirmation sent back by the platform.' + dismiss + '</div>';
+    }
+    return '<div class="card portal-note">SIM-BANK platform opened in a separate window: ' + esc(what) + '. When you confirm the deal there, the confirmation comes back here and is validated. ' +
+      'If nothing arrives (some browsers block messages between file:// pages), click "Download confirmation (.json)" in the bank window and import the file on screen 2 ' +
+      'Import &amp; mapping → Forward confirmations.' + dismiss + '</div>';
+  }
+  function openPortal(from) {
+    var s = slice(), p = OA.handoffPayload(s.data, { choice: s.choice });
+    if (!p) { portalNotice = { error: 'Nothing to request from the bank: there is no open maturity mismatch.' }; return; }
+    var url = OA.buildHandoffUrl(p), w = null;
+    try { w = window.open(url, 'simbank-platform'); } catch (e) { w = null; }
+    portalWin = w || null;
+    portalNotice = { url: url, blocked: !w, product: p.product, usd: p.usd, nearDay: p.nearDay, farDay: p.farDay };
+    audit('BANK_PLATFORM_OPENED', { from: from, product: p.product, obligationId: p.obligationId, bank: p.bank, usd: p.usd,
+      nearDay: p.nearDay, farDay: p.farDay, popupBlocked: !w });
+  }
+  // channel: 'postMessage' (bank platform window) or 'file' (confirmation downloaded from the platform, imported on screen 2).
+  function handleConfirmation(raw, channel, fileName) {
+    var s = slice();
+    var parsed = OA.parseConfirmationPayload(raw);
+    if (!parsed.ok) {
+      confirmResult = { ok: false, text: 'Confirmation rejected: ' + parsed.error };
+      audit('CONFIRMATION_REJECTED', { channel: channel, file: fileName || null, reason: 'SHAPE', message: parsed.error });
+      return;
+    }
+    var c = parsed.confirmation;
+    var r = OA.applyConfirmation(s.data, c, { choice: s.choice });
+    if (!r.ok) {
+      var errs = r.validation && r.error === 'INVALID' ? r.validation.errors : [{ code: r.error, message: r.message }];
+      confirmResult = { ok: false, text: 'Confirmation ' + c.id + ' rejected: ' + errs.map(function (e) { return e.code + ' – ' + e.message; }).join(' ') };
+      audit('CONFIRMATION_REJECTED', { channel: channel, file: fileName || null, id: c.id, product: c.product, dealerRef: c.dealerRef, codes: errs.map(function (e) { return e.code; }) });
+      return;
+    }
+    s.data = r.data;
+    audit('CONFIRMATION_RECEIVED', { channel: channel, file: fileName || null, id: c.id, product: c.product, dealerRef: c.dealerRef, bank: c.bank, usd: c.usd,
+      nearDay: c.nearDay, farDay: c.farDay, rates: [c.nearRate, c.farRate],
+      signatory: c.authorisedSignatory, warnings: r.validation.warnings.map(function (w) { return w.code; }) });
+    if (r.choice && r.choice !== s.choice) {
+      s.choice = r.choice; s.choiceAt = nowStamp();
+      audit('MATURITY_PATH_SET_BY_CONFIRMATION', { path: r.choice, id: c.id });
+    }
+    if (r.relink) audit('MISMATCH_CLEARED', { id: c.id, obligationId: c.obligationId, relink: r.relink });
+    var warn = r.validation.warnings.map(function (w) { return w.code + ' – ' + w.message; }).join(' ');
+    confirmResult = { ok: true, text: 'Confirmation ' + c.id + ' validated and recorded' +
+      (r.relink ? ': USD ' + fmt.num(r.relink.usd, 0) + ' re-linked from Day ' + r.relink.fromDay + ' to Day ' + r.relink.toDay + ', mismatch cleared.' : '.') +
+      (warn ? ' ' + warn : '') + ' All screens recalculated.' };
+    portalNotice = null;
+  }
+  function pullFeed(s, consent) {
+    var resp = OA.mockApiResponse(s.data, consent, { path: E.resolvePath(s.data, s.choice), scenario: s.feedScenario });
+    var r = OA.applyFeed(s.data, consent, resp, { banks: D.BANKS });
+    s.data = r.data;
+    s.feedResponses[consent.bank] = resp;
+    audit('OPEN_API_FEED_RECEIVED', { bank: consent.bank, consentId: consent.consentId, throughDay: resp.throughDay, scenario: resp.scenario,
+      transactions: r.validation.entries.summary.total, postingsAdded: r.added, alreadyRecorded: r.skipped, rejected: r.rejected, quotes: r.quotesAdded,
+      errors: r.validation.errors.map(function (e) { return e.code; }) });
+    bankResult = consent.bank + ' feed: ' + r.validation.entries.summary.total + ' transactions (' + r.added.length + ' new postings, ' + r.skipped +
+      ' already recorded, ' + r.rejected + ' rejected), ' + r.validation.accounts.summary.valid + ' balances, ' + r.quotesAdded + ' rate quotes.' +
+      (r.asOfChanged ? ' As-of moved to Day ' + r.data.asOf.day + '.' : '') + ' All screens recalculated.';
+  }
+
+  // ---------------------------------------------------------------- chat drawer "Ask FXShield" (answers come from FXChat)
+  // History lives in memory only; it is cleared when the dataset changes and on Reset.
+  var chat = { open: false, debug: false, log: [] };
+  function chatAsk(q) {
+    q = String(q || '').trim();
+    if (!q) return;
+    var s = slice();
+    var r = CH.answer(q, { data: s.data, choice: s.choice, bands: D.stressBands });
+    if (r.intent === 'guardrail') audit('CHAT_GUARDRAIL', { question: q, category: r.guardrail });
+    chat.log.push({ q: q, r: r });
+  }
+  function screenOf(id) { return SCREENS.filter(function (x) { return x.id === id; })[0]; }
+  function chatMessage(m) {
+    var r = m.r, sc = r.linkScreen ? screenOf(r.linkScreen) : null;
+    var go = sc ? (canSee(sc.id)
+      ? '<button type="button" class="btn btn-ghost btn-sm" data-action="chat-go" data-screen="' + sc.id + '">Go to screen ' + sc.n + ' ' + esc(sc.label) + '</button>'
+      : '<span class="muted small">Details are on screen ' + sc.n + ' ' + esc(sc.label) + ' (Treasury accountant).</span>') : '';
+    var how = chat.debug ? '<div class="chat-how small">Intent: ' + esc(r.intent) + ' · score ' + esc(r.score) +
+      (r.guardrail ? ' · guardrail: ' + esc(r.guardrail) : '') +
+      ' · entities: ' + esc(['days', 'codes', 'banks', 'refs', 'terms'].filter(function (k) { return r.entities[k].length; })
+        .map(function (k) { return k + ' ' + r.entities[k].join(', '); }).join('; ') || 'none') +
+      (r.corrections.length ? ' · typo fixes: ' + esc(r.corrections.map(function (c) { return c.from + ' → ' + c.to; }).join(', ')) : '') + '</div>' : '';
+    return '<div class="chat-q">' + esc(m.q) + '</div>' +
+      '<div class="chat-a' + (r.intent === 'guardrail' ? ' guard' : '') + '">' + esc(r.text).replace(/\n/g, '<br>') +
+      (r.sources.length ? '<div class="small muted">Sources: ' + esc(r.sources.join(', ')) + '</div>' : '') +
+      (go ? '<div class="btn-row">' + go + '</div>' : '') + how + '</div>';
+  }
+  function renderChat() {
+    var box = document.getElementById('chat');
+    if (!box) return;
+    if (!chat.open) {
+      box.innerHTML = '<button type="button" class="chat-fab" data-action="chat-toggle">Ask FXShield</button>';
+      return;
+    }
+    var input = document.getElementById('chat-input'), typed = input ? input.value : '';
+    box.innerHTML = '<div class="chat-drawer" role="dialog" aria-label="Ask FXShield">' +
+      '<div class="chat-head"><b>Ask FXShield</b><button type="button" class="btn btn-ghost btn-sm" data-action="chat-toggle">Close</button></div>' +
+      '<div class="chat-note small">Offline assistant: explains this company\'s FXShield numbers. It gives no advice and makes no decisions.</div>' +
+      '<div class="chat-chips">' + CH.CHIPS.map(function (q) {
+        return '<button type="button" class="chip" data-action="chat-chip" data-q="' + esc(q) + '">' + esc(q) + '</button>'; }).join('') + '</div>' +
+      '<div class="chat-log">' + (chat.log.length ? chat.log.map(chatMessage).join('') : '<p class="muted small">Ask about exposure, the USD gap, the variance bridge, exception codes, payment-delay options, bank consent or terms.</p>') + '</div>' +
+      '<label class="chat-debug small"><button type="button" class="btn btn-ghost btn-sm" data-action="chat-debug">' +
+        (chat.debug ? 'Hide' : 'Show') + ' how I understood this</button></label>' +
+      '<div class="chat-input-row"><input type="text" id="chat-input" placeholder="Type a question (English or Vietnamese)" autocomplete="off">' +
+      '<button type="button" class="btn btn-sm" data-action="chat-send">Send</button></div></div>';
+    input = document.getElementById('chat-input');
+    if (input) input.value = typed;
+  }
+  function chatClear() { chat.log = []; }
 
   // ---------------------------------------------------------------- events
   function act(action, el) {
@@ -742,7 +999,8 @@
       case 'reset':
         if (!window.confirm('Reset the demo? All decisions, escalations and audit entries are cleared and the datasets are restored.')) return;
         state = freshState(state.datasetId, state.role, state.screen); // also clears saved mappings
-        verifyResult = null; stage = null; importResult = null; break;
+        verifyResult = null; stage = null; importResult = null;
+        pendingConsent = null; bankResult = null; portalWin = null; portalNotice = null; confirmResult = null; chatClear(); break;
       case 'load-sample':
         var srcK = sourceOf(el.getAttribute('data-kind'));
         if (srcK.kind === 'camt') {
@@ -782,7 +1040,55 @@
         s.choice = p; s.choiceAt = nowStamp();
         audit('MATURITY_PATH_CHOSEN', { path: p, label: PATH_LABEL[p], mismatchUsd: a.options.mismatchUsd, day: a.options.day,
           newReceiptDay: a.options.newReceiptDay, baseVnd: opt ? opt.baseVnd : null });
+        if (p === 'B') openPortal('cfo-path-b'); // the swap is requested on the bank's own platform
         break;
+      case 'connect-bank':
+        var cr = OA.createConsentRequest(s.data, el.getAttribute('data-bank'));
+        if (cr.error) return;
+        pendingConsent = cr; bankResult = null; break;
+      case 'cancel-consent':
+        if (pendingConsent) audit('CONSENT_CANCELLED', { bank: pendingConsent.bank, consentId: pendingConsent.consentId });
+        pendingConsent = null; break;
+      case 'approve-consent':
+        if (!pendingConsent) return;
+        feedState();
+        var granted = OA.approveConsent(pendingConsent, nowStamp());
+        pendingConsent = null;
+        audit('CONSENT_GRANTED', { bank: granted.bank, consentId: granted.consentId, scopes: granted.scopes, readOnly: true,
+          paymentInitiation: false, expiresDay: granted.expiresDay });
+        pullFeed(s, granted); break;
+      case 'refresh-feed':
+        var rc = (s.data.consents || {})[el.getAttribute('data-bank')];
+        if (OA.consentStatus(rc, s.data.asOf.day) !== 'CONNECTED') return;
+        feedState(); pullFeed(s, rc); break;
+      case 'revoke-bank':
+        var rb = el.getAttribute('data-bank'), old = (s.data.consents || {})[rb];
+        if (!old) return;
+        var rv = OA.revokeBank(s.data, rb, nowStamp());
+        s.data = rv.data; delete feedState().feedResponses[rb];
+        audit('CONSENT_REVOKED', { bank: rb, consentId: old.consentId, removedPostings: rv.removedPostings, removedRates: rv.removedRates,
+          removedBalances: rv.removedAccounts });
+        bankResult = rb + ' consent revoked: ' + rv.removedPostings + ' postings, ' + rv.removedAccounts + ' balances and ' + rv.removedRates +
+          ' rate quotes deleted.' + (rv.asOfChanged ? ' As-of back to Day ' + rv.data.asOf.day + '.' : '') + ' All screens recalculated.';
+        break;
+      case 'open-portal':
+        openPortal(el.getAttribute('data-from') || 'screen'); break;
+      case 'dismiss-notice':
+        portalNotice = null; break;
+      case 'chat-toggle':
+        chat.open = !chat.open; renderChat(); return;
+      case 'chat-debug':
+        chat.debug = !chat.debug; renderChat(); return;
+      case 'chat-chip':
+        chatAsk(el.getAttribute('data-q')); break;
+      case 'chat-send':
+        var ci = document.getElementById('chat-input');
+        if (!ci || !String(ci.value).trim()) return;
+        chatAsk(ci.value); ci.value = ''; break;
+      case 'chat-go':
+        var gs = el.getAttribute('data-screen');
+        if (!canSee(gs)) return;
+        state.screen = gs; verifyResult = null; break;
       case 'send-exception':
         if (state.role !== 'ACCOUNTANT') return;
         a = view();
@@ -837,12 +1143,15 @@
   });
   document.addEventListener('change', function (ev) {
     var t = ev.target;
-    if (t.id === 'sel-dataset') { state.datasetId = t.value; verifyResult = null; stage = null; importResult = null; save(); render(); }
+    if (t.id === 'sel-dataset') {
+      state.datasetId = t.value; verifyResult = null; stage = null; importResult = null;
+      pendingConsent = null; bankResult = null; confirmResult = null; portalNotice = null; chatClear(); save(); render();
+    }
     else if (t.getAttribute && t.getAttribute('data-file-kind')) {
       var file = t.files && t.files[0], kind = t.getAttribute('data-file-kind');
       if (!file) return;
       var reader = new FileReader();
-      reader.onload = function () { handleImportText(kind, String(reader.result), file.name); render(); };
+      reader.onload = function () { handleImportText(kind, String(reader.result), file.name); save(); render(); }; // a confirmation file is recorded at once
       reader.onerror = function () { stage = { kind: kind, fileName: file.name, error: 'The file could not be read.' }; render(); };
       reader.readAsText(file);
     }
@@ -851,17 +1160,29 @@
       stage.fields[col] = t.value || null; stage.manual[col] = true;
       stage.approved = false; stage.savedAt = null; stage.validation = null; render();
     }
-    else if (t.id === 'sel-role') { state.role = t.value; verifyResult = null; save(); render(); }
+    else if (t.id === 'sel-role') { if (!ACCESS[t.value]) return; state.role = t.value; verifyResult = null; save(); render(); }
+    else if (t.id === 'sel-feed-scenario') { feedState().feedScenario = t.value; save(); render(); }
     else if (t.getAttribute && t.getAttribute('data-calc')) {
       slice().calc[t.getAttribute('data-calc')] = t.value; save();
       if (t.getAttribute('data-calc') === 'horizon') render(); else renderCalcResult();
     }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && ev.target && ev.target.id === 'chat-input') { ev.preventDefault(); act('chat-send', ev.target); }
   });
   document.addEventListener('input', function (ev) {
     var t = ev.target;
     if (t.tagName === 'INPUT' && t.getAttribute('data-calc')) {
       slice().calc[t.getAttribute('data-calc')] = t.value; save(); renderCalcResult();
     }
+  });
+
+  // Confirmations from the bank platform window. Origin is "null" on file://, so the sender is checked by window identity
+  // (only the window FXShield opened) and every payload is shape-checked and validated before anything changes.
+  window.addEventListener('message', function (ev) {
+    if (!portalWin || ev.source !== portalWin) return;
+    handleConfirmation(ev.data, 'postMessage');
+    save(); render();
   });
 
   render();

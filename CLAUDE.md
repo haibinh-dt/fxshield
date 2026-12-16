@@ -35,7 +35,7 @@ All data is synthetic. Bank names are fictitious: SIM-BANK-A, SIM-BANK-B. Entity
 2 Import & mapping   3 Exposure & hedge policy (policy calculator, maturity options, forward portfolio, rate records)
 4 Bank connections (Open API, simulated)   5 Settlement & variance (matching, bridge, posting checks)
 6 Exceptions   7 Audit log
-Role switcher: Treasury accountant / CFO / Partner bank (simulated). Chat drawer "Ask FXShield". bank-portal.html.
+Role switcher: Treasury accountant / CFO (no bank role: the bank is represented by bank-portal.html, its own system). Chat drawer "Ask FXShield". bank-portal.html.
 
 ## Reference case (hand-calculated; tests must reproduce these exactly)
 - INV-001: AR USD 100,000 due Day 60, budget rate 25,600 → budget VND 2,560.0m.

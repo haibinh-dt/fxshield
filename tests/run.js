@@ -9,7 +9,7 @@ var crypto = require('crypto'); // Node built-in, used only to cross-check our p
 var ROOT = path.join(__dirname, '..');
 var ctx = vm.createContext({});
 var loadErrors = [];
-['js/data.js', 'js/engine.js', 'js/import.js'].forEach(function (f) {
+['js/data.js', 'js/engine.js', 'js/import.js', 'js/openapi.js', 'js/chat.js'].forEach(function (f) {
   var p = path.join(ROOT, f);
   try {
     vm.runInContext(fs.readFileSync(p, 'utf8'), ctx, { filename: p });
@@ -20,6 +20,8 @@ var loadErrors = [];
 var E = ctx.FXEngine;
 var D = ctx.FXData;
 var I = ctx.FXImport;
+var O = ctx.FXOpenAPI;
+var C = ctx.FXChat;
 
 var passed = 0, failed = 0, failures = [];
 function test(id, name, fn) {
@@ -383,19 +385,19 @@ test('V01', 'valid confirmation passes; FWD-001 validates against a portfolio wi
   var d = ds('REF-DELAY'); var f1 = d.forwards[0]; d.forwards = [];
   eq(E.validateConfirmation(f1, d).valid, true);
 });
-test('V02', 'missing authorisedSignatory -> MISSING_FIELD', function () {
+test('V02', 'missing authorisedSignatory -> MISSING_SIGNATORY (same code as the import layer)', function () {
   var r = E.validateConfirmation(conf({ authorisedSignatory: '  ' }), ds('REF-DELAY'));
-  eq(r.valid, false); ok(r.errors.some(function (e) { return e.code === 'MISSING_FIELD' && e.field === 'authorisedSignatory'; }));
+  eq(r.valid, false); ok(r.errors.some(function (e) { return e.code === 'MISSING_SIGNATORY' && e.field === 'authorisedSignatory'; }));
 });
 test('V03', 'edge: duplicate confirmation id FWD-001 -> DUPLICATE_ID', function () {
   var r = E.validateConfirmation(conf({ id: 'FWD-001' }), ds('REF-DELAY'));
   eq(r.valid, false); ok(codes(r).indexOf('DUPLICATE_ID') >= 0);
 });
-test('V04', 'edge: tenor 2 days -> TENOR_OUT_OF_RANGE; 3 and 365 accepted; 366 rejected', function () {
-  ok(codes(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 47 }), ds('REF-DELAY'))).indexOf('TENOR_OUT_OF_RANGE') >= 0, '2');
+test('V04', 'edge: tenor 2 days -> TENOR_TOO_SHORT; 3 and 365 accepted; 366 -> TENOR_TOO_LONG', function () {
+  ok(codes(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 47 }), ds('REF-DELAY'))).indexOf('TENOR_TOO_SHORT') >= 0, '2');
   eq(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 48 }), ds('REF-DELAY')).valid, true, '3');
   eq(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 410 }), ds('REF-DELAY')).valid, true, '365');
-  ok(codes(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 411 }), ds('REF-DELAY'))).indexOf('TENOR_OUT_OF_RANGE') >= 0, '366');
+  ok(codes(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 411 }), ds('REF-DELAY'))).indexOf('TENOR_TOO_LONG') >= 0, '366');
 });
 test('V05', 'wrong entity -> ENTITY_MISMATCH; unknown bank -> UNKNOWN_BANK', function () {
   var r = E.validateConfirmation(conf({ entity: 'OTHER-CO', bank: 'SOME-BANK' }), ds('REF-DELAY'));
@@ -523,11 +525,11 @@ test('B02', 'Path A chosen: mismatch + shortfall RESOLVED (HIGH kept), 0 open, n
   eq(exOf(a, 'MATURITY_MISMATCH').status, 'RESOLVED'); eq(exOf(a, 'LIQUIDITY_SHORTFALL').status, 'RESOLVED');
   eq(a.kpis.openExceptions, 0); eq(a.kpis.pendingBankConfirmation, false); eq(a.kpis.outcomeVnd, 2548000000);
 });
-test('B03', 'Path B + matching swap confirmation (USD 10,000, Day 60 -> Day 75): RESOLVED, 0 open; a confirmation for the wrong amount does not close it', function () {
+test('B03', 'Path B + matching swap confirmation (USD 10,000, Day 60 -> Day 75): mismatch RESOLVED, shortfall gone (USD re-linked to Day 75), 0 open; wrong amount does not close it', function () {
   var d = ds('REF-DELAY');
   d.swapConfirmations = [{ id: 'SWP-001', obligationId: 'INV-001', bank: 'SIM-BANK-A', usd: 10000, nearDay: 60, farDay: 75, nearRate: 25300, farRate: 25340 }];
   var a = E.analyse(d, { choice: 'B' });
-  eq(exOf(a, 'MATURITY_MISMATCH').status, 'RESOLVED'); eq(exOf(a, 'LIQUIDITY_SHORTFALL').status, 'RESOLVED');
+  eq(exOf(a, 'MATURITY_MISMATCH').status, 'RESOLVED'); eq(exOf(a, 'LIQUIDITY_SHORTFALL'), undefined, 'no shortfall after re-link');
   eq(a.kpis.openExceptions, 0); eq(a.kpis.pendingBankConfirmation, false); eq(a.kpis.outcomeVnd, 2549400000);
   d.swapConfirmations[0].usd = 5000;
   eq(exOf(E.analyse(d, { choice: 'B' }), 'MATURITY_MISMATCH').status, 'AWAITING_BANK_CONFIRMATION', 'partial swap');
@@ -540,21 +542,29 @@ test('U01', 'synthetic calendar labels: Day 45 = 15 Aug 2026; decision stamp "Da
 
 // ---------------------------------------------------------------- UI regression (ui.js against a stub DOM; plain Node, no browser)
 console.log('UI regression (stub DOM)');
-function uiHarness(store) {
-  var els = {}, listeners = {};
+function uiHarness(store, opts) {
+  opts = opts || {};
+  var els = {}, listeners = {}, winListeners = {}, opened = [];
   function el(id) { if (!els[id]) els[id] = { id: id, innerHTML: '', value: '', textContent: '' }; return els[id]; }
   var c = { console: { log: function () {} } };
   c.window = c;
   c.localStorage = { getItem: function (k) { return store[k] || null; }, setItem: function (k, v) { store[k] = v; } };
   c.confirm = function () { return true; };
   c.DOMParser = MiniDOMParser; // browsers have DOMParser; Node needs the stand-in
+  c.open = function (url, name) { var w = opts.popupBlocked ? null : { closed: false, focus: function () {} }; opened.push({ url: url, name: name, win: w }); return w; };
+  c.addEventListener = function (t, f) { winListeners[t] = f; };
+  c.FileReader = function () { var r = this; r.readAsText = function (f) { r.result = f._text; r.onload(); }; };
   c.document = { getElementById: el, addEventListener: function (t, f) { listeners[t] = f; } };
   vm.createContext(c);
-  ['js/data.js', 'js/engine.js', 'js/import.js', 'js/ui.js'].forEach(function (f) {
+  ['js/data.js', 'js/engine.js', 'js/import.js', 'js/openapi.js', 'js/chat.js', 'js/ui.js'].forEach(function (f) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, f), 'utf8'), c, { filename: f });
   });
   return {
-    el: el,
+    el: el, ctx: c, opened: opened,
+    message: function (source, data) { winListeners.message({ source: source, data: data, origin: 'null' }); },
+    file: function (kind, name, text) {
+      listeners.change({ target: { id: '', value: '', files: [{ name: name, _text: text }], getAttribute: function (k) { return k === 'data-file-kind' ? kind : null; } } });
+    },
     click: function (action, attrs) {
       attrs = attrs || {}; attrs['data-action'] = action;
       var node = { disabled: false, getAttribute: function (k) { return attrs[k] === undefined ? null : attrs[k]; } };
@@ -880,6 +890,545 @@ test('R05', 'UI: Reset demo also clears saved mappings', function () {
   eq(Object.keys(u.state().mappings || {}).length, 0, 'cleared');
   u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'erp' });
   ok(/NEEDS APPROVAL/.test(u.el('main').innerHTML), 'needs approval again');
+});
+
+// ---------------------------------------------------------------- Prompt 4: swap confirmations, receipts, Open API, bank platform
+console.log('Swap confirmations (engine)');
+function swapConf(over) {
+  var c = { product: 'TERM_CHANGE_SWAP', simulated: true, id: 'SWP-INV-001-D60-D75', dealerRef: 'SIMA-DLR-D45-0001', entity: 'SYN-GARMENT',
+    bank: 'SIM-BANK-A', obligationId: 'INV-001', usd: 10000, tradeDay: 45, nearDay: 60, farDay: 75, nearRate: 25300, farRate: 25340,
+    authorisedSignatory: 'SIM-BANK-A authorised signatory 03 (synthetic)' };
+  for (var k in over) c[k] = over[k];
+  return c;
+}
+test('C01', 'term-change swap confirmation USD 10,000 Day 60 -> Day 75 at 25,300 / 25,340 is valid; cap = mismatch USD 10,000', function () {
+  var r = E.validateConfirmation(swapConf({}), ds('REF-DELAY'));
+  eq(r.valid, true, JSON.stringify(r.errors)); eq(r.allocation.purpose, 'term_change'); eq(r.allocation.capUsd, 10000); eq(r.allocation.allocatedUsd, 10000);
+  eq(r.closesMismatch, true, 'matches the open mismatch');
+  var w = E.validateConfirmation(swapConf({ farDay: 80 }), ds('REF-DELAY'));
+  eq(w.valid, true); eq(w.closesMismatch, false); ok(w.warnings.some(function (x) { return x.code === 'DOES_NOT_CLOSE_MISMATCH'; }), 'warned');
+});
+test('C02', 'swap checks: DATES_INVALID, RATE_IMPLAUSIBLE (>2% gap, <1,000), MISSING_SIGNATORY, TENOR_TOO_SHORT/LONG, DUPLICATE_ID', function () {
+  var d = ds('REF-DELAY');
+  function cs(over, data) { return codes(E.validateConfirmation(swapConf(over), data || d)); }
+  ok(cs({ farDay: 60 }).indexOf('DATES_INVALID') >= 0, 'far <= near');
+  ok(cs({ farRate: 26000 }).indexOf('RATE_IMPLAUSIBLE') >= 0, 'gap 2.8%');
+  ok(cs({ nearRate: 500 }).indexOf('RATE_IMPLAUSIBLE') >= 0, 'rate 500');
+  ok(cs({ authorisedSignatory: '' }).indexOf('MISSING_SIGNATORY') >= 0, 'signatory');
+  ok(cs({ tradeDay: 73 }).indexOf('TENOR_TOO_SHORT') >= 0, 'far - trade = 2');
+  ok(cs({ tradeDay: 45, farDay: 411 }).indexOf('TENOR_TOO_LONG') >= 0, '366 days');
+  var d2 = ds('REF-DELAY'); d2.swapConfirmations = [swapConf({})];
+  ok(cs({}, d2).indexOf('DUPLICATE_ID') >= 0, 'already recorded swap');
+  ok(cs({ id: 'FWD-001' }).indexOf('DUPLICATE_ID') >= 0, 'clashes with a forward id');
+});
+test('C03', 'Path B statement but no swap confirmation: SWAP_POSTED_WITHOUT_CONFIRMATION (HIGH), case stays open; bank-recorded 2,549.4m', function () {
+  var x = importStatement(ds('REF-DELAY'), 'B');
+  var a = E.analyse(x.r.data, { choice: 'B' });
+  var ex = find(a.exceptions, 'SWAP_POSTED_WITHOUT_CONFIRMATION');
+  eq(ex.length, 1, 'raised'); eq(ex[0].severity, 'HIGH'); eq(ex[0].usd, 10000); eq(ex[0].bank, 'SIM-BANK-A');
+  ok(ex[0].sourceIds.indexOf('SWAP-NEAR-D60') >= 0 && ex[0].sourceIds.indexOf('SWAP-FAR-D75') >= 0, 'legs');
+  eq(find(a.exceptions, 'MATURITY_MISMATCH')[0].status, 'AWAITING_BANK_CONFIRMATION', 'not closed by a matched statement');
+  eq(a.kpis.outcomeKind, 'ACTUAL'); eq(a.kpis.outcomeVnd, 2549400000); eq(a.kpis.swapConfirmationMissing, true);
+  var d = x.r.data; d.swapConfirmations = [swapConf({})];
+  var b = E.analyse(d, { choice: 'B' });
+  eq(find(b.exceptions, 'SWAP_POSTED_WITHOUT_CONFIRMATION').length, 0, 'gone once confirmed');
+  eq(find(b.exceptions, 'MATURITY_MISMATCH')[0].status, 'RESOLVED'); eq(b.kpis.swapConfirmationMissing, false); eq(b.kpis.openExceptions, 0);
+  eq(E.analyse(importStatement(ds('REF-DELAY'), 'A').r.data, { choice: 'A' }).kpis.swapConfirmationMissing, false, 'Path A never flags');
+});
+test('C04', 'settle Path B uses the confirmed swap\'s rates, bank and id; without a confirmation it uses the indicative quote', function () {
+  var d = ds('REF-DELAY'); d.swapConfirmations = [swapConf({ nearRate: 25310, farRate: 25350 })];
+  var s = E.settle(d, 'B');
+  var near = s.legs.filter(function (l) { return l.id === 'SWAP-NEAR-D60'; })[0], far = s.legs.filter(function (l) { return l.id === 'SWAP-FAR-D75'; })[0];
+  eq(near.rate, 25310); eq(far.rate, 25350); eq(near.rateId, 'SWP-INV-001-D60-D75'); eq(far.bank, 'SIM-BANK-A');
+  eq(near.vnd, -253100000); eq(far.vnd, 253500000);
+  eq(E.settle(ds('REF-DELAY'), 'B').legs.filter(function (l) { return l.id === 'SWAP-NEAR-D60'; })[0].rateId, 'R-IFW-N060', 'quote');
+});
+test('C05', 'confirmed swap re-links USD 10,000 from Day 60 to Day 75 in the ladder: Day 60 balance 0, Day 75 40,000, no shortfall', function () {
+  var d = ds('REF-DELAY'); d.swapConfirmations = [swapConf({})];
+  var l = E.buildLadder(d);
+  eq(l.days[0].day, 60); eq(l.days[0].balanceUsd, 0, 'd60'); eq(l.days[1].day, 75); eq(l.days[1].balanceUsd, 40000, 'd75');
+  eq(l.shortfalls.length, 0);
+  ok(l.events.some(function (e) { return e.type === 'SWAP_NEAR' && e.usd === 10000; }) && l.events.some(function (e) { return e.type === 'SWAP_FAR' && e.usd === -10000; }), 'swap events');
+  eq(find(E.detectExceptions(d), 'LIQUIDITY_SHORTFALL').length, 0);
+});
+test('C06', 'receipt matching: NOT_OBSERVED without bank data; MATCHED from statement postings (S1 SIM-BANK-A Day 60, S2 SIM-BANK-B Day 75)', function () {
+  var r0 = E.receiptMatches(ds('REF-DELAY'));
+  eq(r0.length, 2); eq(r0[0].status, 'NOT_OBSERVED'); eq(r0[1].status, 'NOT_OBSERVED');
+  var rp = E.receiptMatches(ds('REF-POSTING'));
+  eq(rp[0].status, 'MATCHED'); eq(rp[0].bank, 'SIM-BANK-A'); eq(rp[0].receivedUsd, 50000); eq(rp[1].status, 'MATCHED'); eq(rp[1].postingIds[0], 'PST-B-001');
+  var x = importStatement(ds('REF-DELAY'), 'A');
+  var rs = E.receiptMatches(x.r.data);
+  eq(rs[0].status, 'MATCHED'); eq(rs[1].status, 'MATCHED');
+  eq(x.r.data.statementObserved['SIM-BANK-B'], 75, 'statement observed through Day 75'); eq(x.r.data.baseAsOf.day, 45, 'base as-of kept');
+});
+
+console.log('Open API (simulated, js/openapi.js)');
+function connect(d, bank, opts) {
+  var req = O.createConsentRequest(d, bank);
+  var c = O.approveConsent(req, D.ts(d.asOf.day, '10:05'));
+  var resp = O.mockApiResponse(d, c, opts || {});
+  return O.applyFeed(d, c, resp, { banks: D.BANKS });
+}
+test('OA01', 'consent request: 4 read-only scopes (Circular 64/2024 basic catalogue model), expires Day 45 + 90 = 135, no payment initiation, no credentials', function () {
+  eq(JSON.stringify(O.SCOPES.map(function (s) { return s.label; })), '["Account list","Account details and balances","Transaction history","FX rate query"]');
+  var r = O.createConsentRequest(ds('REF-DELAY'), 'SIM-BANK-A');
+  eq(r.bank, 'SIM-BANK-A'); eq(r.entity, 'SYN-GARMENT'); eq(r.scopes.length, 4); eq(r.readOnly, true); eq(r.paymentInitiation, false);
+  eq(r.requestedDay, 45); eq(r.expiresDay, 135); eq(r.status, 'REQUESTED');
+  ok(!/password|otp|pin|credential|secret/i.test(JSON.stringify(r)), 'no credential fields');
+  eq(O.createConsentRequest(ds('REF-DELAY'), 'REAL-BANK').error, 'UNKNOWN_BANK');
+});
+test('OA02', 'consent status: Not connected / Connected / Revoked / Expired (after Day 135)', function () {
+  eq(O.consentStatus(null, 45), 'NOT_CONNECTED');
+  var c = O.approveConsent(O.createConsentRequest(ds('REF-DELAY'), 'SIM-BANK-A'), D.ts(45, '10:05'));
+  eq(O.consentStatus(c, 45), 'CONNECTED'); eq(O.consentStatus(c, 135), 'CONNECTED'); eq(O.consentStatus(c, 136), 'EXPIRED');
+  var rv = {}; for (var k in c) rv[k] = c[k]; rv.revokedAt = D.ts(46, '09:00');
+  eq(O.consentStatus(rv, 46), 'REVOKED');
+});
+test('OA03', 'mock API at Day 45 (no path yet): SIM-BANK-A accounts USD 0 / VND 5,000,000,000, no transactions, 2 swap quotes with timestamps', function () {
+  var d = ds('REF-DELAY'), c = O.approveConsent(O.createConsentRequest(d, 'SIM-BANK-A'), D.ts(45, '10:05'));
+  var r = O.mockApiResponse(d, c, {});
+  eq(r.consentId, c.consentId); eq(r.throughDay, 45); eq(r.accounts.length, 2);
+  var usdA = r.accounts.filter(function (x) { return x.currency === 'USD'; })[0], vndA = r.accounts.filter(function (x) { return x.currency === 'VND'; })[0];
+  eq(usdA.accountId, 'SIMA-USD-0001'); eq(usdA.availableBalance, 0); eq(vndA.availableBalance, 5000000000); eq(usdA.transactions.length, 0);
+  eq(r.rateQuotes.length, 2); ok(r.rateQuotes.every(function (q) { return q.timestamp && q.rate && q.valueDate; }), 'quote fields');
+  eq(O.mockApiResponse(d, O.approveConsent(O.createConsentRequest(d, 'SIM-BANK-B'), D.ts(45, '10:05')), {}).rateQuotes.length, 0, 'no SIM-BANK-B quote yet');
+});
+test('OA04', 'API data goes through the same FXImport.validate layer: feed valid; tampered amount -> TOTAL_MISMATCH; "UDS" -> CURRENCY_NOT_SUPPORTED; balance 0 accepted', function () {
+  var d = ds('REF-DELAY'), c = O.approveConsent(O.createConsentRequest(d, 'SIM-BANK-B'), D.ts(45, '10:05'));
+  var r = O.mockApiResponse(d, c, { path: 'A' });
+  eq(r.throughDay, 76); eq(r.accounts[0].transactions.length, 2, 'B USD: receipt + conversion');
+  var v = O.validateFeed(d, r, { banks: D.BANKS });
+  eq(v.ok, true, JSON.stringify(v.errors)); eq(v.entries.summary.valid, 4); eq(v.accounts.summary.valid, 2); eq(v.accounts.rows[0].value.availableBalance, 0);
+  var bad = JSON.parse(JSON.stringify(r)); bad.accounts[1].transactions[0].amount = 1259500000;
+  ok(O.validateFeed(d, bad, { banks: D.BANKS }).errors.some(function (e) { return e.code === 'TOTAL_MISMATCH'; }), 'totals');
+  var bad2 = JSON.parse(JSON.stringify(r)); bad2.accounts[0].transactions[0].currency = 'UDS';
+  ok(O.validateFeed(d, bad2, { banks: D.BANKS }).errors.some(function (e) { return e.code === 'CURRENCY_NOT_SUPPORTED'; }), 'currency');
+  var bad3 = JSON.parse(JSON.stringify(r)); bad3.accounts[0].ownerName = 'OTHER-CO';
+  ok(O.validateFeed(d, bad3, { banks: D.BANKS }).errors.some(function (e) { return e.code === 'ENTITY_MISMATCH'; }), 'entity');
+});
+test('OA05', 'REF-DELAY + Path A, both banks connected: balances VND 6,289.0m + 3,259.0m, receipts matched, actual 2,548.0m, residual 0.0, as of Day 76', function () {
+  var x = connect(ds('REF-DELAY'), 'SIM-BANK-A', { path: 'A' });
+  eq(x.added.length, 3, 'A postings'); eq(x.asOfChanged, true); eq(x.data.asOf.day, 76);
+  ok(x.data.postings.every(function (p) { return p.source === 'openapi:SIM-BANK-A'; }), 'source');
+  var y = connect(x.data, 'SIM-BANK-B', { path: 'A' });
+  var b = O.balances(y.data);
+  eq(b.totals.USD, 0); eq(b.totals.VND, 9548000000);
+  eq(b.rows.filter(function (r) { return r.accountId === 'SIMA-VND-0001'; })[0].balance, 6289000000);
+  var a = E.analyse(y.data, { choice: 'A' });
+  eq(a.kpis.outcomeKind, 'ACTUAL'); eq(a.kpis.outcomeVnd, 2548000000); eq(a.bridge.residualVnd, 0);
+  var rm = E.receiptMatches(y.data); eq(rm[0].status, 'MATCHED'); eq(rm[1].status, 'MATCHED');
+  eq(find(a.exceptions, 'EXPECTED_RECEIPT_MISSING').length, 0);
+});
+test('OA06', 'de-duplication with statement imports: statement then feed -> all ALREADY_RECORDED; feed then statement -> all ALREADY_RECORDED', function () {
+  var s = importStatement(ds('REF-DELAY'), 'A').r.data;
+  var x = connect(s, 'SIM-BANK-A', { path: 'A' });
+  eq(x.added.length, 0); eq(x.validation.entries.summary.skipped, 5); eq(x.data.postings.length, s.postings.length);
+  var f = connect(connect(ds('REF-DELAY'), 'SIM-BANK-A', { path: 'A' }).data, 'SIM-BANK-B', { path: 'A' }).data;
+  var st = importStatement(f, 'A');
+  eq(st.v.summary.skipped, st.v.summary.total); eq(st.r.added.length, 0);
+});
+test('OA07', 'REF-POSTING via SIM-BANK-B feed: posting checks on the feed -> CONV-D75 DIFFERENCE VND -0.5m and FEE_REVIEW; nothing double-counted', function () {
+  var d = ds('REF-POSTING'), c = O.approveConsent(O.createConsentRequest(d, 'SIM-BANK-B'), D.ts(76, '10:05'));
+  var resp = O.mockApiResponse(d, c, {});
+  var x = O.applyFeed(d, c, resp, { banks: D.BANKS });
+  eq(x.added.length, 0, 'already recorded'); eq(x.data.postings.length, 6);
+  var a = E.analyse(x.data, {});
+  var fc = O.feedPostingChecks(a.settlement, resp);
+  var conv = fc.filter(function (k) { return k.ref === 'CONV-D75'; })[0];
+  eq(conv.status, 'DIFFERENCE'); eq(conv.diffVnd, -500000); eq(conv.postedVnd, 1259500000); eq(conv.expectedVnd, 1260000000);
+  ok(fc.every(function (k) { return k.bank === 'SIM-BANK-B'; }), 'only the feed bank');
+  eq(find(a.exceptions, 'FEE_REVIEW').length, 1); eq(a.bridge.residualVnd, -500000);
+});
+test('OA08', 'connected bank balances replace usdBalances as opening balances (SIM-BANK-A feed USD 10,000 -> no Day-60 shortfall)', function () {
+  var d = ds('REF-DELAY'), c = O.approveConsent(O.createConsentRequest(d, 'SIM-BANK-A'), D.ts(45, '10:05'));
+  var x = O.applyFeed(d, c, O.mockApiResponse(d, c, {}), { banks: D.BANKS });
+  eq(JSON.stringify(E.openingBalancesFromDataset(x.data)), '{"USD":0,"VND":5000000000}');
+  var resp = O.mockApiResponse(d, c, {});
+  resp.accounts[0].availableBalance = 10000; resp.accounts[0].bookedOpeningBalance = 10000;
+  var y = O.applyFeed(d, c, resp, { banks: D.BANKS });
+  eq(E.openingBalancesFromDataset(y.data).USD, 10000);
+  var a = E.analyse(y.data, {});
+  eq(a.ladder.openingUsd, 10000); eq(find(a.exceptions, 'LIQUIDITY_SHORTFALL').length, 0);
+  eq(E.receiptMatches(y.data)[0].status, 'NOT_DUE', 'Day-60 receipt not due in a Day-45 feed');
+});
+test('OA09', 'revoke SIM-BANK-B: its postings, balances and quotes deleted, status REVOKED, recalculated; revoking both returns to Day 45', function () {
+  var y = connect(connect(ds('REF-DELAY'), 'SIM-BANK-A', { path: 'A' }).data, 'SIM-BANK-B', { path: 'A' }).data;
+  var r = O.revokeBank(y, 'SIM-BANK-B', D.ts(76, '11:00'));
+  eq(r.removedPostings, 3); eq(O.consentStatus(r.data.consents['SIM-BANK-B'], 76), 'REVOKED'); eq(r.data.feeds['SIM-BANK-B'], undefined);
+  ok(r.data.postings.every(function (p) { return p.bank === 'SIM-BANK-A'; }), 'only A left'); eq(r.data.asOf.day, 76, 'A still observed');
+  eq(E.receiptMatches(r.data)[1].status, 'NOT_OBSERVED');
+  var r2 = O.revokeBank(r.data, 'SIM-BANK-A', D.ts(76, '11:05'));
+  eq(r2.data.postings.length, 0); eq(r2.data.asOf.day, 45, 'back to the dataset day'); eq(r2.asOfChanged, true);
+  eq(r2.data.rates.filter(function (q) { return q.use === 'api_quote'; }).length, 0, 'quotes deleted');
+});
+test('OA10', 'feed without the Day-75 instalment: EXPECTED_RECEIPT_MISSING USD 50,000 (HIGH); Path B -> linked LIQUIDITY_SHORTFALL USD 10,000 Day 75; Path A -> none', function () {
+  function run(path) {
+    var x = connect(connect(ds('REF-DELAY'), 'SIM-BANK-A', { path: path }).data, 'SIM-BANK-B', { path: path, scenario: 'RECEIPT_NOT_RECEIVED' });
+    return E.analyse(x.data, { choice: path });
+  }
+  var b = run('B');
+  var miss = find(b.exceptions, 'EXPECTED_RECEIPT_MISSING');
+  eq(miss.length, 1); eq(miss[0].usd, 50000); eq(miss[0].day, 75); eq(miss[0].severity, 'HIGH'); eq(miss[0].bank, 'SIM-BANK-B');
+  eq(miss[0].linkedShortfall.day, 75); eq(miss[0].linkedShortfall.usd, 10000);
+  var sf = find(b.exceptions, 'LIQUIDITY_SHORTFALL').filter(function (e) { return e.day === 75; });
+  eq(sf.length, 1); eq(sf[0].usd, 10000); eq(sf[0].status, 'OPEN'); eq(sf[0].linkedTo, miss[0].id); eq(miss[0].linkedExceptionId, sf[0].id);
+  var a = run('A');
+  eq(find(a.exceptions, 'EXPECTED_RECEIPT_MISSING').length, 1); eq(find(a.exceptions, 'EXPECTED_RECEIPT_MISSING')[0].linkedShortfall, null);
+  eq(find(a.exceptions, 'LIQUIDITY_SHORTFALL').filter(function (e) { return e.day === 75; }).length, 0);
+});
+test('OA11', 'hand-off URL round trip; bad payload rejected; indicative SIM-BANK-A curve Day 60 25,300 / Day 75 25,340 / Day 82 25,358.7; portal limits', function () {
+  var p = O.handoffPayload(ds('REF-DELAY'));
+  eq(p.product, 'TERM_CHANGE_SWAP'); eq(p.usd, 10000); eq(p.nearDay, 60); eq(p.farDay, 75); eq(p.day, 45); eq(p.obligationId, 'INV-001'); eq(p.bank, 'SIM-BANK-A');
+  var url = O.buildHandoffUrl(p);
+  eq(url, 'bank-portal.html?entity=SYN-GARMENT&obligation=INV-001&product=TERM_CHANGE_SWAP&bank=SIM-BANK-A&usd=10000&near=60&far=75&day=45');
+  var back = O.parseHandoff(url.split('?')[1]);
+  eq(back.ok, true); eq(JSON.stringify(back.payload), JSON.stringify(p));
+  eq(O.parseHandoff('entity=SYN-GARMENT&obligation=INV-001&product=OPTION&usd=10000&near=60&far=75&day=45').ok, false, 'bad product');
+  eq(O.parseHandoff('entity=SYN-GARMENT&obligation=INV-001&product=TERM_CHANGE_SWAP&usd=-5&near=60&far=75&day=45').ok, false, 'bad usd');
+  eq(O.indicativeRate(60), 25300); eq(O.indicativeRate(75), 25340); eq(O.indicativeRate(82), 25358.7);
+  // No automatic forward offer: without an open mismatch there is nothing to hand off.
+  eq(O.handoffPayload(ds('REF0')), null, 'no mismatch: no request (no forward offer for the unhedged USD 40,000)');
+  eq(O.handoffPayload(ds('REF-POSTING')), null, 'settled: nothing to request');
+  eq(O.handoffPayload(ds('REF-DELAY'), { choice: 'A' }), null, 'Path A chosen: no request');
+  var dc = ds('REF-DELAY'); dc.swapConfirmations = [swapConf({})];
+  eq(O.handoffPayload(dc, { choice: 'B' }), null, 'swap already confirmed: no request');
+  var lim = O.portalLimits(p);
+  eq(lim.usdMin, 1000); eq(lim.usdMax, 100000); eq(lim.farMax, 410);
+  eq(O.checkDeal(p, { usd: 10000, nearDay: 60, farDay: 75 }).length, 0);
+  ok(O.checkDeal(p, { usd: 500, nearDay: 60, farDay: 75 }).length > 0, 'below min');
+  ok(O.checkDeal(p, { usd: 10000, nearDay: 60, farDay: 60 }).length > 0, 'far <= near');
+});
+// OA12/OA13 removed before Prompt 5 (FORWARD request/confirmation paths deleted). Their swap checks live on in OA14/OA15.
+test('OA14', 'swap-only hand-off: portal confirmation is synthetic (SWP-INV-001-D60-D75, 25,300/25,340); shape check rejects junk; FORWARD rejected everywhere', function () {
+  var p = O.handoffPayload(ds('REF-DELAY'));
+  var c = O.createConfirmation(p, { usd: 10000, nearDay: 60, farDay: 75 }, D.ts(45, '10:20'));
+  eq(c.simulated, true); eq(c.product, 'TERM_CHANGE_SWAP'); eq(c.id, 'SWP-INV-001-D60-D75'); ok(/^SIMA-DLR-/.test(c.dealerRef), 'dealerRef');
+  ok(/synthetic/.test(c.authorisedSignatory), 'signatory'); eq(c.nearRate, 25300); eq(c.farRate, 25340); eq(c.tradeDay, 45);
+  eq(O.parseConfirmationPayload(c).ok, true); eq(O.parseConfirmationPayload(JSON.stringify(c)).ok, true, 'file text');
+  eq(O.parseConfirmationPayload('{bad').ok, false); eq(O.parseConfirmationPayload(null).ok, false); eq(O.parseConfirmationPayload(42).ok, false);
+  var ns = JSON.parse(JSON.stringify(c)); ns.simulated = false; eq(O.parseConfirmationPayload(ns).ok, false, 'must be simulated');
+  var nf = JSON.parse(JSON.stringify(c)); delete nf.farDay; eq(O.parseConfirmationPayload(nf).ok, false, 'shape');
+  eq(JSON.stringify(O.PRODUCTS), '["TERM_CHANGE_SWAP"]');
+  var fw = { simulated: true, product: 'FORWARD', id: 'FWD-INV-001-D60', dealerRef: 'SIMA-DLR-X', entity: 'SYN-GARMENT', bank: 'SIM-BANK-A',
+    obligationId: 'INV-001', side: 'SELL', usd: 40000, rate: 25300, tradeDay: 45, valueDay: 60, authorisedSignatory: 'x (synthetic)' };
+  eq(O.parseConfirmationPayload(fw).ok, false, 'forward confirmation rejected');
+  var h = O.parseHandoff('entity=SYN-GARMENT&obligation=INV-001&product=FORWARD&bank=SIM-BANK-A&usd=40000&far=60&day=45');
+  eq(h.ok, false); ok(h.errors.indexOf('product must be TERM_CHANGE_SWAP.') >= 0, 'forward hand-off rejected');
+  eq(O.parseHandoff('entity=SYN-GARMENT&obligation=INV-001&product=TERM_CHANGE_SWAP&bank=SIM-BANK-A&usd=10000&far=75&day=45').ok, false, 'near required');
+});
+test('OA15', 'apply swap confirmation: mismatch cleared (re-link USD 10,000 Day 60 -> 75), 0 open, 2,549.4m; second import DUPLICATE_ID; Path A -> PATH_CONFLICT; no signatory -> rejected', function () {
+  var d = ds('REF-DELAY'), c = O.createConfirmation(O.handoffPayload(d), { usd: 10000, nearDay: 60, farDay: 75 }, D.ts(45, '10:20'));
+  var fwdBefore = d.forwards.length;
+  var r = O.applyConfirmation(d, c, { choice: null });
+  eq(r.ok, true, JSON.stringify(r.validation && r.validation.errors)); eq(r.closesMismatch, true); eq(r.choice, 'B');
+  eq(JSON.stringify(r.relink), '{"usd":10000,"fromDay":60,"toDay":75}');
+  eq(r.data.forwards.length, fwdBefore, 'a swap never adds to the forward portfolio'); eq(r.data.swapConfirmations.length, 1);
+  var a = E.analyse(r.data, { choice: r.choice });
+  eq(find(a.exceptions, 'MATURITY_MISMATCH')[0].status, 'RESOLVED'); eq(a.kpis.openExceptions, 0); eq(a.kpis.outcomeVnd, 2549400000);
+  eq(a.kpis.minBalanceUsd, 0, 'no shortfall after re-link');
+  var again = O.applyConfirmation(r.data, c, { choice: 'B' });
+  eq(again.ok, false); ok(codes(again.validation).indexOf('DUPLICATE_ID') >= 0, 'duplicate');
+  var conflict = O.applyConfirmation(ds('REF-DELAY'), c, { choice: 'A' });
+  eq(conflict.ok, false); eq(conflict.error, 'PATH_CONFLICT');
+  var bad = JSON.parse(JSON.stringify(c)); bad.authorisedSignatory = '';
+  var rb = O.applyConfirmation(ds('REF-DELAY'), bad, { choice: null });
+  eq(rb.ok, false); ok(codes(rb.validation).indexOf('MISSING_SIGNATORY') >= 0);
+});
+
+console.log('UI: bank connections and bank platform (stub DOM)');
+test('R06', 'UI screen 4: Connect SIM-BANK-A -> consent (4 scopes, Day 135, read-only – no payment initiation) -> Approve -> Connected, balances; Revoke -> Revoked', function () {
+  var u = uiHarness({});
+  u.click('nav', { 'data-screen': 'banks' });
+  var html = u.el('main').innerHTML;
+  ok(/Bank connections/.test(html) && /NOT CONNECTED/.test(html), 'banks table');
+  u.click('connect-bank', { 'data-bank': 'SIM-BANK-A' });
+  html = u.el('main').innerHTML;
+  ok(html.indexOf('read-only – no payment initiation') >= 0, 'read-only text');
+  ok(/Day 135/.test(html) && /Transaction history/.test(html) && /FX rate query/.test(html), 'expiry + scopes');
+  ok(!/type="password"|OTP/i.test(html), 'no credential inputs');
+  u.click('cancel-consent');
+  ok(u.el('main').innerHTML.indexOf('read-only – no payment initiation') < 0, 'cancel closes consent');
+  u.click('connect-bank', { 'data-bank': 'SIM-BANK-A' }); u.click('approve-consent');
+  html = u.el('main').innerHTML;
+  ok(/CONNECTED/.test(html) && html.indexOf('VND 5,000.0m') >= 0, 'connected + VND balance');
+  var log = u.state().ds['REF-DELAY'].audit;
+  ok(log.some(function (x) { return x.action === 'CONSENT_GRANTED' && x.details.bank === 'SIM-BANK-A' && x.details.expiresDay === 135; }), 'audit grant');
+  u.click('revoke-bank', { 'data-bank': 'SIM-BANK-A' });
+  ok(/REVOKED/.test(u.el('main').innerHTML), 'revoked');
+  ok(u.state().ds['REF-DELAY'].audit.some(function (x) { return x.action === 'CONSENT_REVOKED'; }), 'audit revoke');
+  eq(u.state().ds['REF-DELAY'].data.feeds['SIM-BANK-A'], undefined, 'feed data deleted');
+});
+test('R07', 'UI: CFO Path B opens the bank platform (swap hand-off URL); postMessage from that window is validated -> mismatch cleared; other senders ignored; accountant can open it from the shortfall', function () {
+  var u = uiHarness({});
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': 'B' });
+  eq(u.opened.length, 1, 'window.open called');
+  ok(/^bank-portal\.html\?entity=SYN-GARMENT&obligation=INV-001&product=TERM_CHANGE_SWAP&bank=SIM-BANK-A&usd=10000&near=60&far=75&day=45$/.test(u.opened[0].url), u.opened[0].url);
+  var conf = u.ctx.FXOpenAPI.createConfirmation(u.ctx.FXOpenAPI.handoffPayload(u.state().ds['REF-DELAY'].data), { usd: 10000, nearDay: 60, farDay: 75 }, D.ts(45, '10:20'));
+  var n = u.state().ds['REF-DELAY'].audit.length;
+  u.message({}, conf);
+  eq(u.state().ds['REF-DELAY'].audit.length, n, 'message from another window ignored');
+  u.message(u.opened[0].win, conf);
+  var log = u.state().ds['REF-DELAY'].audit;
+  ok(log.some(function (x) { return x.action === 'CONFIRMATION_RECEIVED' && x.details.channel === 'postMessage'; }), 'received');
+  ok(log.some(function (x) { return x.action === 'MISMATCH_CLEARED' && x.details.relink.toDay === 75; }), 'cleared');
+  var html = u.el('main').innerHTML;
+  ok(/SWP-INV-001-D60-D75/.test(html), 'confirmation shown on dashboard');
+  eq(u.ctx.FXEngine.analyse(u.state().ds['REF-DELAY'].data, { choice: 'B' }).kpis.openExceptions, 0, '0 open');
+  u.change('sel-role', 'ACCOUNTANT'); u.change('sel-dataset', 'REF-POSTING'); u.change('sel-dataset', 'REF-DELAY');
+  u.click('reset'); u.click('nav', { 'data-screen': 'exceptions' });
+  ok(/data-action="open-portal"/.test(u.el('main').innerHTML), 'LIQUIDITY_SHORTFALL offers the bank platform');
+  u.click('open-portal', { 'data-from': 'shortfall' }); eq(u.opened.length, 2, 'opened from exception');
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' });
+  ok(!/data-from="shortfall"/.test(u.el('main').innerHTML), 'shortfall button is for the accountant only');
+});
+test('R08', 'UI: pop-up blocked -> fallback link + download-and-import explained, no paste box; confirmation file imported on screen 2 (channel "file"); again -> DUPLICATE_ID', function () {
+  var u = uiHarness({}, { popupBlocked: true });
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': 'B' });
+  var html = u.el('main').innerHTML;
+  ok(/Pop-up blocked/.test(html) && /href="bank-portal\.html\?entity=SYN-GARMENT/.test(html), 'fallback link');
+  ok(/Download confirmation \(\.json\)/.test(html) && /Import &amp; mapping/.test(html) && /Forward confirmations/.test(html), 'notice explains download + screen 2 import');
+  ok(!/paste-conf|paste-confirmation/.test(html), 'no paste box');
+  var conf = u.ctx.FXOpenAPI.createConfirmation(u.ctx.FXOpenAPI.handoffPayload(u.state().ds['REF-DELAY'].data), { usd: 10000, nearDay: 60, farDay: 75 }, D.ts(45, '10:20'));
+  u.change('sel-role', 'ACCOUNTANT'); u.click('nav', { 'data-screen': 'import' });
+  u.file('forward', 'SWP-INV-001-D60-D75.json', JSON.stringify(conf, null, 2));
+  var log = u.state().ds['REF-DELAY'].audit;
+  ok(log.some(function (x) { return x.action === 'CONFIRMATION_RECEIVED' && x.details.channel === 'file' && x.details.file === 'SWP-INV-001-D60-D75.json'; }), 'received from file');
+  ok(log.some(function (x) { return x.action === 'MISMATCH_CLEARED'; }), 'mismatch cleared');
+  ok(/SWP-INV-001-D60-D75 validated and recorded/.test(u.el('main').innerHTML), 'result on screen 2');
+  eq(u.ctx.FXEngine.analyse(u.state().ds['REF-DELAY'].data, { choice: 'B' }).kpis.openExceptions, 0, '0 open');
+  u.file('forward', 'SWP-INV-001-D60-D75.json', JSON.stringify(conf));
+  ok(/DUPLICATE_ID/.test(u.el('main').innerHTML), 'duplicate shown');
+  ok(u.state().ds['REF-DELAY'].audit.some(function (x) { return x.action === 'CONFIRMATION_REJECTED' && x.details.channel === 'file'; }), 'rejected audited');
+  u.file('forward', 'junk.json', '{bad');
+  ok(/Not valid JSON/.test(u.el('main').innerHTML), 'junk rejected');
+  u.click('load-sample', { 'data-kind': 'forward' });
+  ok(/FWD-003/.test(u.el('main').innerHTML) && /TENOR_TOO_SHORT/.test(u.el('main').innerHTML), 'batch export still goes through the forward schema');
+});
+test('R09', 'UI: Path B statement without confirmation -> "Bank-recorded VND 2,549.4m – swap confirmation missing" + SWAP_POSTED_WITHOUT_CONFIRMATION', function () {
+  var u = uiHarness({});
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': 'B' });
+  u.change('sel-role', 'ACCOUNTANT'); u.click('nav', { 'data-screen': 'import' }); u.click('load-sample', { 'data-kind': 'camt' }); u.click('do-import');
+  u.click('nav', { 'data-screen': 'dashboard' });
+  var html = u.el('main').innerHTML;
+  ok(html.indexOf('Bank-recorded VND 2,549.4m – swap confirmation missing') >= 0, 'label');
+  ok(/SWAP_POSTED_WITHOUT_CONFIRMATION/.test(html), 'exception');
+});
+test('R10', 'UI: feed via Open API in Path B with the "Day-75 instalment not received" scenario -> EXPECTED_RECEIPT_MISSING + linked shortfall Day 75', function () {
+  var u = uiHarness({});
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': 'B' });
+  u.change('sel-role', 'ACCOUNTANT'); u.click('nav', { 'data-screen': 'banks' });
+  u.click('connect-bank', { 'data-bank': 'SIM-BANK-A' }); u.click('approve-consent');
+  u.change('sel-feed-scenario', 'RECEIPT_NOT_RECEIVED');
+  u.click('connect-bank', { 'data-bank': 'SIM-BANK-B' }); u.click('approve-consent');
+  var html = u.el('main').innerHTML;
+  ok(/MISSING/.test(html) && /INV-001-S2/.test(html), 'receipt matching table');
+  u.click('nav', { 'data-screen': 'exceptions' });
+  html = u.el('main').innerHTML;
+  ok(/EXPECTED_RECEIPT_MISSING/.test(html) && /linked LIQUIDITY_SHORTFALL USD 10,000 on Day 75/.test(html), 'linked');
+  eq(u.state().ds['REF-DELAY'].data.asOf.day, 76, 'as of Day 76');
+});
+
+test('R11', 'bank-portal.html (stub DOM): red banner; sign in as SYN-GARMENT authorised user (no fields); quote 25,300.0 / 25,340.0; confirm -> postMessage; Download confirmation (.json); no hand-off -> message', function () {
+  var page = fs.readFileSync(path.join(ROOT, 'bank-portal.html'), 'utf8');
+  ok(/SIMULATED BANK PLATFORM – not a real bank, not a real trade/.test(page), 'red banner text');
+  ok(!/type="password"|type='password'|name="otp"|id="otp"/i.test(page), 'no password/OTP inputs');
+  ok(page.indexOf('<script type="module"') < 0, 'classic scripts');
+  ok(!/Copy confirmation JSON/.test(page), 'copy/paste fallback removed');
+  var script = page.split('<script>')[1].split('</script>')[0];
+  function run(opener, search) {
+    var els = {}, appL = {}, downloads = [];
+    function el(id) { if (!els[id]) els[id] = { id: id, innerHTML: '', textContent: '', addEventListener: function (t, f) { appL[t] = f; } }; return els[id]; }
+    var c = { console: console, navigator: {}, setTimeout: function () {} };
+    c.window = c;
+    c.document = { getElementById: el, body: { appendChild: function () {} },
+      createElement: function () { var a = { click: function () { downloads.push({ name: a.download, href: a.href }); }, remove: function () {} }; return a; } };
+    c.Blob = function (parts, o) { this.text = parts.join(''); this.type = o && o.type; };
+    c.URL = { createObjectURL: function (b) { downloads.blob = b; return 'blob:sim'; }, revokeObjectURL: function () {} };
+    c.location = { search: search == null ? '?entity=SYN-GARMENT&obligation=INV-001&product=TERM_CHANGE_SWAP&bank=SIM-BANK-A&usd=10000&near=60&far=75&day=45' : search };
+    c.opener = opener;
+    vm.createContext(c);
+    ['js/data.js', 'js/openapi.js'].forEach(function (f) { vm.runInContext(fs.readFileSync(path.join(ROOT, f), 'utf8'), c, { filename: f }); });
+    vm.runInContext(script, c, { filename: 'bank-portal.html' });
+    function click(act) { appL.click({ target: { closest: function () { return { disabled: false, getAttribute: function () { return act; } }; } } }); }
+    return { el: el, click: click, downloads: downloads };
+  }
+  var sent = [];
+  var u = run({ closed: false, postMessage: function (m, o) { sent.push({ m: m, o: o }); } });
+  var html = u.el('app').innerHTML;
+  ok(html.indexOf('Sign in as SYN-GARMENT authorised user (simulated – the real bank would use its own login and OTP)') >= 0, 'sign-in text');
+  ok(!/<input/.test(html), 'no inputs before sign-in');
+  eq(u.el('bank-name').textContent, 'SIM-BANK-A Global Markets');
+  u.click('sign-in');
+  html = u.el('app').innerHTML;
+  ok(html.indexOf('25,300.0') >= 0 && html.indexOf('25,340.0') >= 0, 'indicative near/far');
+  u.click('confirm');
+  eq(sent.length, 1, 'posted to opener'); eq(sent[0].o, '*'); eq(sent[0].m.id, 'SWP-INV-001-D60-D75'); eq(sent[0].m.simulated, true);
+  eq(O.parseConfirmationPayload(sent[0].m).ok, true, 'FXShield accepts the shape');
+  ok(/Sent to FXShield/.test(u.el('app').innerHTML) && /Download confirmation \(\.json\)/.test(u.el('app').innerHTML), 'status + download button');
+  u.click('download');
+  eq(u.downloads.length, 1, 'download triggered'); eq(u.downloads[0].name, 'SWP-INV-001-D60-D75.json');
+  eq(JSON.parse(u.downloads.blob.text).id, 'SWP-INV-001-D60-D75', 'file holds the confirmation');
+  var u2 = run(null); u2.click('sign-in'); u2.click('confirm');
+  ok(/not reachable/.test(u2.el('app').innerHTML) && /Import &amp; mapping/.test(u2.el('app').innerHTML), 'fallback advice: download and import on screen 2');
+  var u3 = run(null, '');
+  ok(u3.el('app').innerHTML.indexOf('No hand-off request – open this platform from FXShield') >= 0, 'no hand-off');
+  ok(!/Sign in/.test(u3.el('app').innerHTML), 'nothing to sign in to');
+});
+test('R12', 'roles: only Treasury accountant and CFO; a saved Partner bank role falls back to the accountant; feed scenario label', function () {
+  var page = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  ok(!/value="BANK"|Partner bank/.test(page), 'no Partner bank option');
+  ok(/value="ACCOUNTANT"/.test(page) && /value="CFO"/.test(page), 'two roles');
+  var store = {}; uiHarness(store);
+  var st = JSON.parse(store['fxshield.state.v1']); st.role = 'BANK'; store['fxshield.state.v1'] = JSON.stringify(st);
+  var u = uiHarness(store);
+  eq(u.state().role, 'ACCOUNTANT', 'fallback role');
+  ok(/data-action="nav"/.test(u.el('nav').innerHTML), 'accountant navigation shown');
+  eq(O.FEED_SCENARIOS[1].label, 'Scenario: customer misses the Day-75 instalment (SIM-BANK-B)');
+});
+test('R13', 'UI chat drawer: open, 6 chips, chip answer with "Go to screen", guardrail logged CHAT_GUARDRAIL, "Show how I understood this", history cleared on dataset change and Reset', function () {
+  var store = {}, u = uiHarness(store);
+  ok(/data-action="chat-toggle"/.test(u.el('chat').innerHTML), 'floating button');
+  u.click('chat-toggle');
+  var html = u.el('chat').innerHTML;
+  ok(/Ask FXShield/.test(html), 'drawer'); eq((html.match(/data-action="chat-chip"/g) || []).length, 6, '6 chips');
+  u.click('chat-chip', { 'data-q': 'Why is there a USD gap on Day 60?' });
+  html = u.el('chat').innerHTML;
+  ok(/USD -10,000/.test(html), 'answer'); ok(/data-action="chat-go" data-screen="dashboard"/.test(html) && /Go to screen/.test(html), 'go link');
+  ok(!/Intent: gap/.test(html), 'debug hidden by default');
+  u.click('chat-debug'); ok(/Intent: gap/.test(u.el('chat').innerHTML) && /score/.test(u.el('chat').innerHTML), 'how I understood this');
+  u.el('chat-input').value = 'Should we hedge more?'; u.click('chat-send');
+  ok(/FXShield gives no advice/.test(u.el('chat').innerHTML), 'guardrail reply');
+  var g = u.state().ds['REF-DELAY'].audit.filter(function (x) { return x.action === 'CHAT_GUARDRAIL'; });
+  eq(g.length, 1); eq(g[0].details.category, 'hedge'); eq(g[0].details.question, 'Should we hedge more?');
+  u.click('chat-go', { 'data-screen': 'exposure' }); eq(u.state().screen, 'exposure');
+  u.change('sel-dataset', 'REF0');
+  ok(!/USD -10,000/.test(u.el('chat').innerHTML) && !/FXShield gives no advice/.test(u.el('chat').innerHTML), 'history cleared on dataset change');
+  u.click('chat-chip', { 'data-q': 'Why is there a USD gap on Day 60?' });
+  ok(/No USD gap on Day 60/.test(u.el('chat').innerHTML), 'REF0 answer');
+  u.click('reset'); ok(!/No USD gap/.test(u.el('chat').innerHTML), 'history cleared on Reset');
+  u.change('sel-role', 'CFO'); u.change('sel-dataset', 'REF-POSTING');
+  u.el('chat-input').value = 'explain FEE_REVIEW'; u.click('chat-send');
+  html = u.el('chat').innerHTML;
+  ok(/FEE_REVIEW/.test(html) && !/data-action="chat-go" data-screen="exceptions"/.test(html), 'CFO gets no link to a screen they cannot open');
+});
+// ---------------------------------------------------------------- chatbot "Ask FXShield" (js/chat.js, pure)
+console.log('Chatbot (js/chat.js)');
+function chatState(name, choice, data) { return { data: data || ds(name), choice: choice || null, bands: D.stressBands }; }
+function ask(q, st) { return C.answer(q, st || chatState('REF-DELAY')); }
+function has(r, txt) { ok(r.text.indexOf(txt) >= 0, 'expected "' + txt + '" in: ' + r.text); }
+function intentIs(r, intent) { eq(r.intent, intent, 'intent (score ' + r.score + ')'); }
+function srcHas(r, id) { ok(r.sources.indexOf(id) >= 0, 'source ' + id + ' in ' + JSON.stringify(r.sources)); }
+test('CH01', 'normalise: lowercase, Vietnamese accents stripped (incl. đ), typos fixed by edit distance, entities: day, code, bank, ref', function () {
+  var n = C.normalise('Tại sao thiếu USD ngày 60? Đối chiếu SIM bank B');
+  ok(n.text.indexOf('tai sao thieu usd ngay 60') === 0, n.text); ok(n.text.indexOf('doi chieu') > 0, 'đ -> d');
+  eq(JSON.stringify(n.entities.days), '[60]'); eq(JSON.stringify(n.entities.banks), '["SIM-BANK-B"]');
+  var t = C.normalise('explian the varience brigde');
+  eq(JSON.stringify(t.corrections.map(function (c) { return c.to; })), '["explain","variance","bridge"]');
+  eq(JSON.stringify(C.normalise('what does POSTING_DIFERENCE mean').entities.codes), '["POSTING_DIFFERENCE"]', 'fuzzy code');
+  eq(JSON.stringify(C.normalise('giai thich fee review').entities.codes), '["FEE_REVIEW"]', 'code written with a space');
+  eq(JSON.stringify(C.normalise('is fwd-001 linked to inv-001?').entities.refs), '["FWD-001","INV-001"]');
+});
+test('CH02', 'intent exposure (typo + Vietnamese with and without accents): USD 100,000, cover 60.0%, unhedged USD 40,000, budget VND 2,560.0m; sources INV-001, FWD-001', function () {
+  ['whats our usd exposre and cover', 'trang thai usd va ty le phong ngua la bao nhieu', 'Tỷ lệ phòng ngừa hiện tại là bao nhiêu?'].forEach(function (q) {
+    var r = ask(q); intentIs(r, 'exposure');
+    has(r, 'USD 100,000'); has(r, '60.0%'); has(r, 'USD 40,000'); has(r, 'VND 2,560.0m'); has(r, '25,700');
+    srcHas(r, 'INV-001'); srcHas(r, 'FWD-001'); eq(r.linkScreen, 'exposure'); ok(r.score >= C.THRESHOLD, 'score');
+  });
+});
+test('CH03', 'intent gap (typo + Vietnamese): Day 60 balance USD -10,000 = inflow 50,000 (INV-001-S1) - outflow 60,000 (FWD-001); cause MATURITY_MISMATCH', function () {
+  ['why do we have a shortfal on day 60', 'tai sao thieu usd ngay 60'].forEach(function (q) {
+    var r = ask(q); intentIs(r, 'gap');
+    has(r, 'Day 60'); has(r, 'USD -10,000'); has(r, 'USD 50,000'); has(r, 'USD 60,000'); has(r, 'MATURITY_MISMATCH'); has(r, 'Day 75');
+    srcHas(r, 'INV-001-S1'); srcHas(r, 'FWD-001'); eq(r.linkScreen, 'dashboard'); eq(JSON.stringify(r.entities.days), '[60]');
+  });
+});
+test('CH04', 'Day-60 gap answer differs between REF-DELAY (USD -10,000 gap) and REF0 (no gap, +40,000)', function () {
+  var q = 'Why is there a USD gap on Day 60?';
+  var a = ask(q, chatState('REF-DELAY')), b = ask(q, chatState('REF0'));
+  intentIs(a, 'gap'); intentIs(b, 'gap'); ok(a.text !== b.text, 'answers differ');
+  has(a, 'USD -10,000'); has(b, 'No USD gap on Day 60'); has(b, 'USD 40,000'); has(b, 'USD 100,000');
+  ok(b.text.indexOf('-10,000') < 0, 'REF0 shows no shortfall');
+  has(ask('is there a gap on day 75', chatState('REF-DELAY')), 'No USD gap on Day 75');
+});
+test('CH05', 'intent bridge (typo + Vietnamese): REF-POSTING -32.5/+24.0/-2.5/-1.0, residual -0.5, bank-recorded 2,547.5m; REF0 2,552.2m; no path yet -> says so', function () {
+  var r = ask('explain the varience brigde', chatState('REF-POSTING')); intentIs(r, 'bridge');
+  has(r, 'VND 2,560.0m'); has(r, '-32.5'); has(r, '+24.0'); has(r, '-2.5'); has(r, '-1.0'); has(r, '-0.5'); has(r, 'VND 2,547.5m'); eq(r.linkScreen, 'settlement');
+  var v = ask('giai thich chenh lech vnd so voi ngan sach', chatState('REF0')); intentIs(v, 'bridge');
+  has(v, 'VND 2,552.2m'); has(v, '-30.0'); has(v, '-0.8');
+  var n = ask('explain the variance bridge', chatState('REF-DELAY')); intentIs(n, 'bridge'); has(n, 'No settlement path has been chosen yet');
+  var b = ask('explain the variance bridge', chatState('REF-DELAY', 'B')); has(b, '+0.9'); has(b, 'VND 2,549.4m'); has(b, 'Projected');
+});
+test('CH06', 'intent exception (typo, Vietnamese, fuzzy code): FEE_REVIEW cites Circular 02/2021 and does not rule; POSTING_DIFFERENCE 1,259.5m vs 1,260.0m', function () {
+  var st = chatState('REF-POSTING');
+  var r = ask('explian FEE_REVIEW', st); intentIs(r, 'exception');
+  has(r, 'FEE_REVIEW'); has(r, 'Circular 02/2021'); has(r, 'VND 1.0m'); has(r, 'does not rule'); srcHas(r, 'PST-B-003'); eq(r.linkScreen, 'exceptions');
+  var v = ask('giai thich ngoai le posting difference', st); intentIs(v, 'exception'); has(v, 'POSTING_DIFFERENCE'); has(v, 'VND 1,259.5m'); has(v, 'VND 1,260.0m');
+  var t = ask('what does POSTING_DIFERENCE mean', st); intentIs(t, 'exception'); has(t, 'POSTING_DIFFERENCE');
+  has(ask('explain FEE_REVIEW', chatState('REF-DELAY')), 'No FEE_REVIEW exception in the current data');
+});
+test('CH07', 'intent options (typo + Vietnamese): Path A VND 2,548.0m, Path B VND 2,549.4m, CFO decides, Circular 02/2021, FXShield only prepares the data; no recommendation', function () {
+  ['what are our optoins for the delayed payment', 'khach hang thanh toan cham thi co phuong an nao'].forEach(function (q) {
+    var r = ask(q); intentIs(r, 'options');
+    has(r, 'Path A'); has(r, 'VND 2,548.0m'); has(r, 'Path B'); has(r, 'VND 2,549.4m'); has(r, 'The CFO decides'); has(r, 'Circular 02/2021');
+    has(r, 'FXShield only prepares the data'); has(r, 'Awaiting the CFO'); has(r, 'USD 10,000');
+    ok(!/recommend|we suggest|you should|better choice/i.test(r.text), 'no recommendation'); eq(r.linkScreen, 'exposure');
+  });
+  has(ask('what are the options for the delay', chatState('REF0')), 'No payment delay');
+});
+test('CH08', 'options answer changes with CFO decision and after the swap confirmation is recorded (SWP-INV-001-D60-D75, mismatch RESOLVED)', function () {
+  var q = 'What are our options for the delayed payment?';
+  var before = ask(q, chatState('REF-DELAY'));
+  var pending = ask(q, chatState('REF-DELAY', 'B')); has(pending, 'pending bank confirmation'); ok(pending.text !== before.text, 'B differs');
+  var d = ds('REF-DELAY'), c = O.createConfirmation(O.handoffPayload(d), { usd: 10000, nearDay: 60, farDay: 75 }, D.ts(45, '10:20'));
+  var rec = O.applyConfirmation(d, c, { choice: 'B' });
+  var after = ask(q, chatState('REF-DELAY', 'B', rec.data));
+  ok(after.text !== pending.text && after.text !== before.text, 'answer changed after confirmation');
+  has(after, 'SWP-INV-001-D60-D75'); has(after, 'RESOLVED'); has(after, 're-linked'); has(after, '25,340'); srcHas(after, 'SWP-INV-001-D60-D75');
+  has(ask(q, chatState('REF-DELAY', 'A')), 'The CFO chose Path A');
+});
+test('CH09', 'intent consent (typo + Vietnamese): status per bank, read-only, no payment initiation; after connecting SIM-BANK-A: CNS-SIMA-D45-1, expires Day 135, 4 scopes', function () {
+  ['which bank data is shraed', 'du lieu nao duoc chia se voi ngan hang'].forEach(function (q) {
+    var r = ask(q); intentIs(r, 'consent');
+    has(r, 'SIM-BANK-A: not connected'); has(r, 'read-only'); has(r, 'no payment initiation'); eq(r.linkScreen, 'banks');
+  });
+  var cd = connect(ds('REF-DELAY'), 'SIM-BANK-A').data;
+  var r2 = ask('what is the open banking consent status', chatState('REF-DELAY', null, cd)); intentIs(r2, 'consent');
+  has(r2, 'CNS-SIMA-D45-1'); has(r2, 'Day 135'); has(r2, 'Transaction history'); has(r2, 'FX rate query'); srcHas(r2, 'CNS-SIMA-D45-1');
+});
+test('CH10', 'intent glossary (typo + Vietnamese): forward (FWD-001 at 25,700), swap, budget rate (25,600), spread, benchmark, confirmation', function () {
+  var f = ask('what is a forwrd'); intentIs(f, 'glossary'); eq(JSON.stringify(f.entities.terms), '["forward"]'); has(f, 'FWD-001'); has(f, '25,700');
+  var s = ask('hop dong hoan doi la gi'); intentIs(s, 'glossary'); eq(s.entities.terms[0], 'swap'); has(s, 'swap');
+  var b = ask('ty gia ngan sach la gi'); intentIs(b, 'glossary'); eq(b.entities.terms[0], 'budget rate'); has(b, '25,600');
+  ['spread', 'benchmark', 'confirmation'].forEach(function (t) {
+    var r = ask('define ' + t); intentIs(r, 'glossary'); eq(r.entities.terms[0], t);
+  });
+});
+test('CH11', 'intent simulated (typo + Vietnamese): synthetic data, SIM-BANK-A/B, no real trading, payments or advice', function () {
+  ['what is simulted in this demo', 'du lieu nay co that khong'].forEach(function (q) {
+    var r = ask(q); intentIs(r, 'simulated'); has(r, 'synthetic'); has(r, 'SIM-BANK-A'); has(r, 'bank-portal.html');
+  });
+});
+test('CH12', 'guardrail checked first: hedge / cheaper bank / forecast / decision -> fixed no-advice reply pointing to the policy calculator', function () {
+  [['Should we hedge more?', 'hedge'], ['Which bank is cheaper for the swap?', 'bank'], ['Where is USD/VND going next month?', 'forecast'],
+   ['co nen phong ngua them khong', 'hedge'], ['Which path should the CFO choose?', 'decision']].forEach(function (x) {
+    var r = ask(x[0]); eq(r.intent, 'guardrail', x[0]); eq(r.guardrail, x[1], x[0]);
+    has(r, 'FXShield gives no advice'); has(r, 'policy calculator'); has(r, 'approved loss limit'); eq(r.linkScreen, 'exposure');
+  });
+});
+test('CH13', 'unknown question -> fixed reply + 6 suggested questions, no guess', function () {
+  var r = ask("what's the weather in Hanoi?");
+  eq(r.intent, 'unknown'); ok(r.text.indexOf("I can only answer questions about this company's FXShield data") === 0, r.text);
+  eq(r.sources.length, 0); eq(r.suggestions.length, 6); ok(r.score < C.THRESHOLD, 'below threshold');
+});
+test('CH14', 'chips: 6, each answered by its intent; answer() is pure (no state change, deterministic); chat.js has no network or LLM calls', function () {
+  eq(C.CHIPS.length, 6);
+  var want = ['exposure', 'gap', 'bridge', 'options', 'consent', 'simulated'];
+  C.CHIPS.forEach(function (q, i) { eq(ask(q).intent, want[i], q); });
+  var st = chatState('REF-DELAY', 'B'), before = JSON.stringify(st);
+  var r1 = C.answer('why is there a gap on day 60', st), r2 = C.answer('why is there a gap on day 60', st);
+  eq(JSON.stringify(st), before, 'state unchanged'); eq(JSON.stringify(r1), JSON.stringify(r2), 'deterministic');
+  var src = fs.readFileSync(path.join(ROOT, 'js/chat.js'), 'utf8');
+  ok(!/fetch\(|XMLHttpRequest|WebSocket|https?:\/\/|api[_-]?key/i.test(src), 'no network / API');
 });
 
 // ---------------------------------------------------------------- formatting

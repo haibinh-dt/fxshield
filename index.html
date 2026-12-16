@@ -28,7 +28,6 @@
         <select id="sel-role">
           <option value="ACCOUNTANT">Treasury accountant</option>
           <option value="CFO">CFO</option>
-          <option value="BANK">Partner bank (simulated)</option>
         </select>
       </label>
       <button type="button" class="btn btn-ghost" data-action="reset">Reset demo</button>
@@ -41,12 +40,16 @@
     <main class="main" id="main"></main>
   </div>
 
+  <div id="chat" class="chat-root" aria-live="polite"></div>
+
   <noscript><p class="noscript">FXShield needs JavaScript enabled.</p></noscript>
 
   <!-- Classic scripts only (no modules) so the page works when opened from file:// -->
   <script src="js/data.js"></script>
   <script src="js/engine.js"></script>
   <script src="js/import.js"></script>
+  <script src="js/openapi.js"></script>
+  <script src="js/chat.js"></script>
   <script src="js/ui.js"></script>
 </body>
 </html>
