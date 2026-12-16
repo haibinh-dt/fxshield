@@ -286,6 +286,17 @@
   }
 
   // ---------------------------------------------------------------- exceptions
+  // A swap confirmation closes a mismatch when it covers the same obligation, near day = forward day,
+  // far day = new receipt day, and at least the mismatched USD. (Validation of the confirmation itself: Prompt 4.)
+  function swapConfirmed(d, m) {
+    return (d.swapConfirmations || []).some(function (c) {
+      return c.obligationId === m.obligationId && c.nearDay === m.day && c.farDay === m.newReceiptDay && c.usd >= m.usd;
+    });
+  }
+  function allSwapsConfirmed(d) {
+    var mism = computeMismatches(d);
+    return mism.length > 0 && mism.every(function (m) { return swapConfirmed(d, m); });
+  }
   function makeException(type, severity, x) {
     var e = { id: type + '-' + (x.sourceIds[0] || 'X') + '-D' + x.day, type: type, severity: severity,
       usd: x.usd, vnd: x.vnd, day: x.day, sourceIds: x.sourceIds, owner: OWNER[type],
@@ -301,28 +312,36 @@
     var settlement = opts.settlement ||
       ((d.postings && d.postings.length && d.settledPath) ? settle(d, d.settledPath) : null);
     var resolvedBy = (settlement && settlement.ok && settlement.pathApplied) ? settlement.path : null;
+    // Path A (spot) or a settled dataset closes the mismatch. Path B is only "swap requested from bank":
+    // it stays open (AWAITING_BANK_CONFIRMATION, MEDIUM) until a matching swap confirmation is recorded.
+    var mismatchStatus = 'OPEN';
+    if (resolvedBy) {
+      mismatchStatus = (resolvedBy === 'B' && !d.settledPath && !allSwapsConfirmed(d)) ? 'AWAITING_BANK_CONFIRMATION' : 'RESOLVED';
+    }
+    var mismatchSeverity = mismatchStatus === 'AWAITING_BANK_CONFIRMATION' ? 'MEDIUM' : 'HIGH';
     function vndAt(usd, day, fallbackRate) {
       var bm = R.bench(day);
       return bm != null ? vnd(usd, bm) : (fallbackRate ? vnd(usd, fallbackRate) : null);
     }
     function push(type, severity, x) { out.push(makeException(type, severity, x)); }
-    var resolvedText = resolvedBy ? ' Settled via Path ' + resolvedBy + '.' : '';
+    var resolvedText = mismatchStatus === 'RESOLVED' ? ' Settled via Path ' + resolvedBy + '.'
+      : (mismatchStatus === 'AWAITING_BANK_CONFIRMATION' ? ' Path B: swap requested from bank; closes when a matching swap confirmation is imported.' : '');
 
     computeMismatches(d).forEach(function (m) {
       var f = (d.forwards || []).filter(function (x) { return x.id === m.forwardId; })[0];
-      push('MATURITY_MISMATCH', 'HIGH', {
+      push('MATURITY_MISMATCH', mismatchSeverity, {
         usd: m.usd, vnd: vndAt(m.usd, m.day, f && f.rate), day: m.day,
         sourceIds: uniq([m.obligationId, m.forwardId].concat(m.changeIds)),
-        status: resolvedBy ? 'RESOLVED' : 'OPEN', newReceiptDay: m.newReceiptDay,
+        status: mismatchStatus, newReceiptDay: m.newReceiptDay,
         message: m.forwardId + ' delivers USD ' + groupNum(m.usd, 0) + ' more on Day ' + m.day +
           ' than ' + m.obligationId + ' is scheduled to receive by then.' + resolvedText,
         action: 'Compare maturity options (Path A spot cover / Path B term-change swap to Day ' + m.newReceiptDay + ') and record the decision.'
       });
     });
     buildLadder(d, { openingBalances: opts.openingBalances }).shortfalls.forEach(function (s) {
-      push('LIQUIDITY_SHORTFALL', 'HIGH', {
+      push('LIQUIDITY_SHORTFALL', mismatchSeverity, {
         usd: s.usd, vnd: vndAt(s.usd, s.day), day: s.day, sourceIds: s.sourceIds,
-        status: resolvedBy ? 'RESOLVED' : 'OPEN',
+        status: mismatchStatus,
         message: 'USD balance across banks falls to -' + groupNum(s.usd, 0) + ' on Day ' + s.day + '.' + resolvedText,
         action: 'CFO to approve how the USD ' + groupNum(s.usd, 0) + ' is funded before Day ' + s.day + '.'
       });
@@ -468,7 +487,7 @@
     var paths = defs.map(function (def) {
       var base = settle(d, def[0]);
       if (!base.ok) return { id: def[0], label: def[1], available: false, error: base.error, message: base.message };
-      var scenarios = ['typical', 'bad', 'severe'].map(function (band) {
+      var scenarios = !bands ? [] : ['typical', 'bad', 'severe'].map(function (band) {
         var pct = bands['1m'][band];
         var down = settle(d, def[0], { shift: -pct / 100 }), up = settle(d, def[0], { shift: pct / 100 });
         return { band: band, pct: pct, downVnd: down.ok ? down.expectedVnd : null, upVnd: up.ok ? up.expectedVnd : null };
@@ -628,6 +647,71 @@
     return { ok: true, checked: log.length, brokenAt: null, reason: null };
   }
 
+  // ---------------------------------------------------------------- view model for the UI
+  // The UI calls analyse() once per render and only formats/lays out what it returns.
+  function openingBalancesFromDataset(d) {
+    return { USD: sum(d.usdBalances || [], function (b) { return b.usd || 0; }),
+      VND: sum(d.usdBalances || [], function (b) { return b.vnd || 0; }) };
+  }
+  // Settled datasets use their settled path; an open mismatch needs a CFO choice ('A'/'B'); otherwise 'NONE'.
+  function resolvePath(d, choice) {
+    if (d.settledPath) return d.settledPath;
+    if (computeMismatches(d).length) return (choice === 'A' || choice === 'B') ? choice : null;
+    return 'NONE';
+  }
+  var STEP_LABELS = { budget: 'Budget', market: 'Market move', forward: 'Forward', swap: 'Swap', spread: 'Bank spread',
+    fees: 'Fees', explained: 'Explained', residual: 'Residual', bankRecorded: 'Bank-recorded' };
+  function bridgeSteps(b) {
+    if (!b || !b.ok) return [];
+    var steps = [], run = b.budgetVnd;
+    function total(key, v) { steps.push({ key: key, label: STEP_LABELS[key], type: 'total', vnd: v, start: 0, end: v }); }
+    function delta(key, v) { steps.push({ key: key, label: STEP_LABELS[key], type: 'delta', vnd: v, start: run, end: run + v }); run += v; }
+    total('budget', b.budgetVnd);
+    ['market', 'forward', 'swap', 'spread', 'fees'].forEach(function (k) { delta(k, b.components[k]); });
+    total('explained', b.explainedVnd);
+    run = b.explainedVnd;
+    delta('residual', b.residualVnd);
+    total('bankRecorded', b.bankRecordedVnd);
+    return steps;
+  }
+  // opts: { choice: 'A'|'B'|null, openingBalances?: {USD, VND}, bands?: stress bands }
+  function analyse(d, opts) {
+    opts = opts || {};
+    var ob = opts.openingBalances || openingBalancesFromDataset(d);
+    var exposure = buildExposure(d);
+    var ladder = buildLadder(d, { openingBalances: ob });
+    var path = resolvePath(d, opts.choice);
+    var settlement = path ? settle(d, path) : null;
+    var okSettle = settlement && settlement.ok ? settlement : null;
+    var bridge = okSettle ? varianceBridge(d, okSettle) : null;
+    var exceptions = detectExceptions(d, { settlement: okSettle, openingBalances: ob });
+    var minDay = ladder.days.filter(function (x) { return x.balanceUsd === ladder.minBalanceUsd; })[0];
+    var outcomeKind = okSettle ? (okSettle.postingsSource === 'bank' ? 'ACTUAL' : 'PROJECTED') : null;
+    var outcome = okSettle ? (outcomeKind === 'ACTUAL' ? okSettle.bankRecordedVnd : okSettle.expectedVnd) : null;
+    var open = exceptions.filter(function (e) { return e.status !== 'RESOLVED'; }); // AWAITING_* still counts as open
+    var pending = exceptions.some(function (e) { return e.status === 'AWAITING_BANK_CONFIRMATION'; });
+    return {
+      datasetId: d.id, asOfDay: d.asOf ? d.asOf.day : null, path: path, openingBalances: ob,
+      exposure: exposure, ladder: ladder, settlement: settlement, bridge: bridge, bridgeSteps: bridgeSteps(bridge),
+      exceptions: exceptions, options: maturityOptions(d, opts.bands),
+      kpis: {
+        netUsd: exposure.netUsd, coverPct: exposure.coverPct, residualUsd: exposure.residualUsd, budgetVnd: exposure.budgetVnd,
+        minBalanceUsd: ladder.minBalanceUsd, minBalanceDay: minDay ? minDay.day : null,
+        openExceptions: open.length, highExceptions: open.filter(function (e) { return e.severity === 'HIGH'; }).length,
+        outcomeVnd: outcome, outcomeKind: outcomeKind, pendingBankConfirmation: pending, varianceVnd: outcome == null ? null : outcome - exposure.budgetVnd,
+        status: !path ? 'AWAITING_DECISION' : (settlement.ok ? 'OK' : settlement.error)
+      }
+    };
+  }
+  // User input parsing (commas allowed). Returns null for blank/invalid input.
+  function parseNumber(s) {
+    if (s == null) return null;
+    var t = String(s).replace(/,/g, '').trim();
+    if (t === '' || !/^-?\d+(\.\d+)?$/.test(t)) return null;
+    return Number(t);
+  }
+  function parseVndM(s) { var n = parseNumber(s); return n == null ? null : Math.round(n * 1e6); }
+
   // ---------------------------------------------------------------- display formatting (rounding happens only here)
   function groupNum(n, dp) {
     var s = Math.abs(n).toFixed(dp);
@@ -650,10 +734,12 @@
     HEDGE_BUFFER_DAYS: HEDGE_BUFFER_DAYS, STALE_MINUTES: STALE_MINUTES, GENESIS_HASH: GENESIS_HASH,
     vnd: vnd,
     buildExposure: buildExposure, buildLadder: buildLadder, detectExceptions: detectExceptions,
-    computeMismatches: computeMismatches, newHedgeMaturityDay: newHedgeMaturityDay, swapFarLegDay: swapFarLegDay,
+    computeMismatches: computeMismatches, swapConfirmed: swapConfirmed, newHedgeMaturityDay: newHedgeMaturityDay, swapFarLegDay: swapFarLegDay,
     tenorOk: tenorOk, deliverableUsd: deliverableUsd,
     stressedRate: stressedRate, policyInputs: policyInputs, policyCover: policyCover, maturityOptions: maturityOptions,
     settle: settle, varianceBridge: varianceBridge, validateConfirmation: validateConfirmation,
+    openingBalancesFromDataset: openingBalancesFromDataset, resolvePath: resolvePath, bridgeSteps: bridgeSteps,
+    analyse: analyse, parseNumber: parseNumber, parseVndM: parseVndM,
     sha256: sha256, canonicalJson: canonicalJson, auditAppend: auditAppend, auditVerify: auditVerify,
     fmt: fmt
   };

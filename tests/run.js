@@ -455,6 +455,143 @@ test('A04', 'edge: tamper + recomputed own hash still detected via next prevHash
   eq(E.auditVerify(log2).ok, false);
 });
 
+// ---------------------------------------------------------------- UI view model (analyse) – every displayed number
+console.log('View model for the UI');
+test('K01', 'REF-DELAY, no decision: KPIs 100,000 / 60.0% / 40,000 / 2,560.0m / min -10,000 Day 60 / 2 open (2 HIGH) / awaiting decision', function () {
+  var a = E.analyse(ds('REF-DELAY'), {});
+  var k = a.kpis;
+  eq(k.netUsd, 100000); eq(k.coverPct, 60); eq(k.residualUsd, 40000); eq(k.budgetVnd, 2560000000);
+  eq(k.minBalanceUsd, -10000, 'min'); eq(k.minBalanceDay, 60, 'min day');
+  eq(k.openExceptions, 2, 'open'); eq(k.highExceptions, 2, 'high');
+  eq(k.outcomeVnd, null, 'no outcome yet'); eq(k.status, 'AWAITING_DECISION'); eq(a.path, null);
+  eq(a.settlement, null); eq(a.options.mismatchUsd, 10000);
+});
+test('K02', 'REF-DELAY + CFO choice: A -> 2,548.0m (variance -12.0m, 0 open); B -> 2,549.4m (variance -10.6m)', function () {
+  var a = E.analyse(ds('REF-DELAY'), { choice: 'A' });
+  eq(a.path, 'A'); eq(a.kpis.outcomeVnd, 2548000000); eq(a.kpis.varianceVnd, -12000000); eq(a.kpis.outcomeKind, 'PROJECTED');
+  eq(a.kpis.openExceptions, 0, 'mismatch + shortfall resolved');
+  var b = E.analyse(ds('REF-DELAY'), { choice: 'B' });
+  eq(b.kpis.outcomeVnd, 2549400000); eq(b.kpis.varianceVnd, -10600000); eq(b.bridge.components.swap, 900000);
+});
+test('K03', 'REF0 -> 2,552.2m (variance -7.8m); REF-POSTING -> actual 2,547.5m (variance -12.5m), 2 open MEDIUM, choice ignored', function () {
+  var r0 = E.analyse(ds('REF0'), {});
+  eq(r0.path, 'NONE'); eq(r0.kpis.outcomeVnd, 2552200000); eq(r0.kpis.varianceVnd, -7800000); eq(r0.kpis.openExceptions, 0);
+  var rp = E.analyse(ds('REF-POSTING'), { choice: 'B' });
+  eq(rp.path, 'A', 'settled path wins'); eq(rp.kpis.outcomeKind, 'ACTUAL'); eq(rp.kpis.outcomeVnd, 2547500000);
+  eq(rp.kpis.varianceVnd, -12500000); eq(rp.kpis.openExceptions, 2); eq(rp.kpis.highExceptions, 0);
+});
+test('K04', 'bridge steps (waterfall): Path A running totals 2,560.0 > 2,527.5 > 2,551.5 > 2,551.5 > 2,549.0 > 2,548.0 = 2,548.0', function () {
+  var a = E.analyse(ds('REF-DELAY'), { choice: 'A' });
+  var st = a.bridgeSteps;
+  eq(JSON.stringify(st.map(function (s) { return s.key; })),
+    '["budget","market","forward","swap","spread","fees","explained","residual","bankRecorded"]');
+  eq(JSON.stringify(st.map(function (s) { return s.end; })),
+    '[2560000000,2527500000,2551500000,2551500000,2549000000,2548000000,2548000000,2548000000,2548000000]');
+  eq(st[1].start, 2560000000); eq(st[1].vnd, -32500000); eq(st[0].type, 'total'); eq(st[1].type, 'delta');
+  var p = E.analyse(ds('REF-POSTING'), {}).bridgeSteps;
+  eq(p[7].vnd, -500000, 'residual step'); eq(p[8].end, 2547500000, 'bank recorded');
+});
+test('K05', 'opening balances from dataset usdBalances (sum across banks); feeds the ladder', function () {
+  eq(JSON.stringify(E.openingBalancesFromDataset(ds('REF-DELAY'))), '{"USD":0,"VND":0}');
+  var d = ds('REF-DELAY'); d.usdBalances = [{ bank: 'SIM-BANK-A', usd: 3000 }, { bank: 'SIM-BANK-B', usd: 7000 }];
+  eq(E.openingBalancesFromDataset(d).USD, 10000);
+  var a = E.analyse(d, {});
+  eq(a.ladder.openingUsd, 10000); eq(a.kpis.minBalanceUsd, 0); eq(a.kpis.highExceptions, 1, 'mismatch only, no shortfall');
+});
+test('K06', 'parse user input: VND millions -> integer VND; USD and rates; blanks -> null', function () {
+  eq(E.parseVndM('40'), 40000000); eq(E.parseVndM('1,259.5'), 1259500000); eq(E.parseVndM(' 30.0 '), 30000000);
+  eq(E.parseVndM(''), null); eq(E.parseVndM('abc'), null);
+  eq(E.parseNumber('50,000'), 50000); eq(E.parseNumber('24,652.8'), 24652.8); eq(E.parseNumber(''), null); eq(E.parseNumber('x'), null);
+});
+
+// ---------------------------------------------------------------- Path B = swap requested, not yet confirmed
+console.log('Path decision states');
+function exOf(a, type) { return a.exceptions.filter(function (e) { return e.type === type; })[0]; }
+test('B01', 'Path B chosen, no swap confirmation: mismatch + shortfall AWAITING_BANK_CONFIRMATION (MEDIUM, still open); projected 2,549.4m pending', function () {
+  var a = E.analyse(ds('REF-DELAY'), { choice: 'B' });
+  ['MATURITY_MISMATCH', 'LIQUIDITY_SHORTFALL'].forEach(function (t) {
+    eq(exOf(a, t).status, 'AWAITING_BANK_CONFIRMATION', t + ' status'); eq(exOf(a, t).severity, 'MEDIUM', t + ' severity');
+  });
+  eq(a.kpis.openExceptions, 2, 'still open'); eq(a.kpis.highExceptions, 0, 'no HIGH');
+  eq(a.kpis.outcomeVnd, 2549400000, 'projected'); eq(a.kpis.outcomeKind, 'PROJECTED'); eq(a.kpis.pendingBankConfirmation, true);
+});
+test('B02', 'Path A chosen: mismatch + shortfall RESOLVED (HIGH kept), 0 open, not pending', function () {
+  var a = E.analyse(ds('REF-DELAY'), { choice: 'A' });
+  eq(exOf(a, 'MATURITY_MISMATCH').status, 'RESOLVED'); eq(exOf(a, 'LIQUIDITY_SHORTFALL').status, 'RESOLVED');
+  eq(a.kpis.openExceptions, 0); eq(a.kpis.pendingBankConfirmation, false); eq(a.kpis.outcomeVnd, 2548000000);
+});
+test('B03', 'Path B + matching swap confirmation (USD 10,000, Day 60 -> Day 75): RESOLVED, 0 open; a confirmation for the wrong amount does not close it', function () {
+  var d = ds('REF-DELAY');
+  d.swapConfirmations = [{ id: 'SWP-001', obligationId: 'INV-001', bank: 'SIM-BANK-A', usd: 10000, nearDay: 60, farDay: 75, nearRate: 25300, farRate: 25340 }];
+  var a = E.analyse(d, { choice: 'B' });
+  eq(exOf(a, 'MATURITY_MISMATCH').status, 'RESOLVED'); eq(exOf(a, 'LIQUIDITY_SHORTFALL').status, 'RESOLVED');
+  eq(a.kpis.openExceptions, 0); eq(a.kpis.pendingBankConfirmation, false); eq(a.kpis.outcomeVnd, 2549400000);
+  d.swapConfirmations[0].usd = 5000;
+  eq(exOf(E.analyse(d, { choice: 'B' }), 'MATURITY_MISMATCH').status, 'AWAITING_BANK_CONFIRMATION', 'partial swap');
+});
+test('U01', 'synthetic calendar labels: Day 45 = 15 Aug 2026; decision stamp "Day 45 · 15 Aug 2026 · 08:31 local"', function () {
+  eq(D.dayDate(45), '15 Aug 2026'); eq(D.dayDate(0), '1 Jul 2026'); eq(D.dayDate(75), '14 Sep 2026');
+  eq(D.decisionStamp(45, '2026-12-16T08:31:22+07:00'), 'Day 45 · 15 Aug 2026 · 08:31 local');
+  eq(D.sentLabel(45, '2026-12-16T08:31:22+07:00'), 'Sent to CFO – Day 45 (15 Aug 2026), 08:31 local');
+});
+
+// ---------------------------------------------------------------- UI regression (ui.js against a stub DOM; plain Node, no browser)
+console.log('UI regression (stub DOM)');
+function uiHarness(store) {
+  var els = {}, listeners = {};
+  function el(id) { if (!els[id]) els[id] = { id: id, innerHTML: '', value: '', textContent: '' }; return els[id]; }
+  var c = { console: { log: function () {} } };
+  c.window = c;
+  c.localStorage = { getItem: function (k) { return store[k] || null; }, setItem: function (k, v) { store[k] = v; } };
+  c.confirm = function () { return true; };
+  c.document = { getElementById: el, addEventListener: function (t, f) { listeners[t] = f; } };
+  vm.createContext(c);
+  ['js/data.js', 'js/engine.js', 'js/ui.js'].forEach(function (f) {
+    vm.runInContext(fs.readFileSync(path.join(ROOT, f), 'utf8'), c, { filename: f });
+  });
+  return {
+    el: el,
+    click: function (action, attrs) {
+      attrs = attrs || {}; attrs['data-action'] = action;
+      var node = { disabled: false, getAttribute: function (k) { return attrs[k] === undefined ? null : attrs[k]; } };
+      listeners.click({ target: { closest: function () { return node; } } });
+    },
+    input: function (key, val) {
+      listeners.input({ target: { tagName: 'INPUT', value: val, getAttribute: function (k) { return k === 'data-calc' ? key : null; } } });
+    },
+    change: function (id, val) { listeners.change({ target: { id: id, value: val, getAttribute: function () { return null; } } }); },
+    state: function () { return JSON.parse(store['fxshield.state.v1']); }
+  };
+}
+test('R01', 'policy "Send to CFO" gives feedback: button disabled + "Sent to CFO – Day 45 (15 Aug 2026), hh:mm local"; persists; Reset clears', function () {
+  var store = {}, u = uiHarness(store);
+  u.click('nav', { 'data-screen': 'exposure' });
+  u.input('stressedOverride', '24,700'); u.input('lossLimitM', '30'); u.input('deliverableOverride', '50,000');
+  var html = u.el('calc-result').innerHTML;
+  ok(/INFEASIBLE/.test(html) && /data-action="send-policy"(?![^>]*disabled)/.test(html), 'button enabled before send');
+  u.click('send-policy');
+  html = u.el('calc-result').innerHTML;
+  ok(/Sent to CFO – Day 45 \(15 Aug 2026\), \d\d:\d\d local/.test(html), 'sent label shown');
+  ok(/data-action="send-policy"[^>]*disabled/.test(html), 'button disabled');
+  u.click('send-policy');
+  eq(u.state().ds['REF-DELAY'].policyCases.length, 1, 'second click ignored');
+  var u2 = uiHarness(store); u2.click('nav', { 'data-screen': 'exposure' });
+  ok(/Sent to CFO – Day 45/.test(u2.el('calc-result').innerHTML), 'persists after reload');
+  u2.click('reset'); u2.click('nav', { 'data-screen': 'exposure' });
+  ok(!/Sent to CFO/.test(u2.el('calc-result').innerHTML), 'reset clears');
+});
+test('R02', 'UI: Path B shows "Projected VND 2,549.4m – Path B, pending bank confirmation"; Settlement labelled "Projected (pending confirmation)"', function () {
+  var u = uiHarness({});
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': 'B' });
+  ok(u.el('main').innerHTML.indexOf('Projected VND 2,549.4m – Path B, pending bank confirmation') >= 0, 'dashboard label');
+  ok(/AWAITING/.test(u.el('main').innerHTML), 'status visible');
+  u.click('nav', { 'data-screen': 'settlement' });
+  ok(u.el('main').innerHTML.indexOf('Projected (pending confirmation)') >= 0, 'settlement label');
+  ok(u.el('main').innerHTML.indexOf('Explained VND 2,549.4m · residual 0.0m') >= 0, 'waterfall total label');
+  u.click('nav', { 'data-screen': 'audit' });
+  ok(/Day 45 · 15 Aug 2026 · \d\d:\d\d local/.test(u.el('main').innerHTML), 'audit decision stamp');
+});
+
 // ---------------------------------------------------------------- formatting
 console.log('Formatting');
 test('F01', 'VND in millions 1 dp, USD with commas', function () {

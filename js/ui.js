@@ -1,0 +1,610 @@
+// FXShield UI: rendering, roles, events, localStorage. Classic script (no modules), works on file://.
+// RULE: this file never computes finance numbers. Every number shown comes from FXEngine (analyse, policyCover,
+// validateConfirmation, auditVerify …) and is formatted with FXEngine.fmt. The only arithmetic here is
+// chart geometry (pixel heights / bar positions), which is never displayed as a number.
+(function () {
+  'use strict';
+  var E = window.FXEngine, D = window.FXData, fmt = E.fmt;
+  var STORE_KEY = 'fxshield.state.v1';
+
+  var SCREENS = [
+    { id: 'dashboard', n: 1, label: 'Dashboard' },
+    { id: 'import', n: 2, label: 'Import & mapping' },
+    { id: 'exposure', n: 3, label: 'Exposure & hedge policy' },
+    { id: 'banks', n: 4, label: 'Bank connections' },
+    { id: 'settlement', n: 5, label: 'Settlement & variance' },
+    { id: 'exceptions', n: 6, label: 'Exceptions' },
+    { id: 'audit', n: 7, label: 'Audit log' }
+  ];
+  var ACCESS = {
+    ACCOUNTANT: ['dashboard', 'import', 'exposure', 'banks', 'settlement', 'exceptions', 'audit'],
+    CFO: ['dashboard', 'exposure', 'settlement', 'audit'],
+    BANK: []
+  };
+  var ROLE_LABEL = { ACCOUNTANT: 'Treasury accountant', CFO: 'CFO', BANK: 'Partner bank (simulated)' };
+  var ACTOR = { ACCOUNTANT: 'acc-01', CFO: 'cfo-01', BANK: 'bank-sim' };
+  var PATH_LABEL = { A: 'Path A – spot cover (no action)', B: 'Path B – term-change swap via bank', NONE: 'No mismatch – standard settlement' };
+  var DEFAULT_CALC = { horizon: '3m', level: 'bad', lossLimitM: '40', forwardRate: '', stressedOverride: '', deliverableOverride: '' };
+
+  // ---------------------------------------------------------------- state + storage
+  var storageOk = true;
+  var state = load();
+
+  function load() {
+    try {
+      var raw = window.localStorage.getItem(STORE_KEY);
+      if (raw) { var s = JSON.parse(raw); if (s && s.v === 1) return s; }
+    } catch (e) { storageOk = false; }
+    return freshState('REF-DELAY', 'ACCOUNTANT', 'dashboard');
+  }
+  function save() {
+    try { window.localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { storageOk = false; }
+  }
+  function freshState(datasetId, role, screen) {
+    return { v: 1, datasetId: datasetId, role: role, screen: screen, ds: {} };
+  }
+  function nowStamp() {
+    var d = new Date(), off = -d.getTimezoneOffset(), sign = off >= 0 ? '+' : '-';
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    off = Math.abs(off);
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' +
+      p(d.getMinutes()) + ':' + p(d.getSeconds()) + sign + p(Math.floor(off / 60)) + ':' + p(off % 60);
+  }
+  // Each dataset keeps its own working copy, decisions and audit log.
+  function slice() {
+    var id = state.datasetId;
+    if (!state.ds[id]) {
+      var data = D.datasets[id]();
+      var log = [];
+      data.obligations.forEach(function (o) {
+        (o.changeHistory || []).forEach(function (c) {
+          log = E.auditAppend(log, { timestamp: c.timestamp, actor: 'erp-import', role: 'System', action: 'SCHEDULE_CHANGE_RECORDED',
+            details: { id: c.id, obligationId: o.id, source: c.source, before: c.before, after: c.after } });
+        });
+      });
+      log = E.auditAppend(log, { timestamp: nowStamp(), actor: 'system', role: 'System', action: 'DATASET_LOADED',
+        details: { dataset: id, asOfDay: data.asOf.day } });
+      state.ds[id] = { data: data, choice: null, choiceAt: null, escalations: {}, policyCases: [], calc: clone(DEFAULT_CALC), audit: log };
+      save();
+    }
+    return state.ds[id];
+  }
+  function audit(action, details) {
+    var s = slice();
+    s.audit = E.auditAppend(s.audit, { timestamp: nowStamp(), actor: ACTOR[state.role], role: ROLE_LABEL[state.role],
+      action: action, details: Object.assign({ asOfDay: s.data.asOf.day }, details) });
+  }
+  function clone(v) { return JSON.parse(JSON.stringify(v)); }
+  function view() {
+    var s = slice();
+    return E.analyse(s.data, { choice: s.choice, bands: D.stressBands });
+  }
+
+  // ---------------------------------------------------------------- html helpers
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function badge(text, cls) { return '<span class="badge ' + esc(cls || text) + '">' + esc(text) + '</span>'; }
+  function usd(v) { return v == null ? '–' : fmt.usd(v); }
+  function vndM(v) { return v == null ? '–' : fmt.vndM(v); }
+  function rate(v) {
+    if (v == null) return '–';
+    var dec = (String(v).split('.')[1] || '').length; // show the rate as stored (max 2 decimals)
+    return fmt.num(v, Math.min(dec, 2));
+  }
+  function day(v) { return v == null ? '–' : 'Day ' + v; }
+  function stamp(s) { return s ? esc(String(s).replace('T', ' ')) : '–'; }
+  // User decisions: synthetic day + date first, real local time second ("Day 45 · 15 Aug 2026 · 08:31 local").
+  function when(localIso) { return localIso ? esc(D.decisionStamp(slice().data.asOf.day, localIso)) : '–'; }
+  function statusBadge(st) { return badge(String(st).replace(/_/g, ' '), st); }
+  function isOpen(e) { return e.status !== 'RESOLVED'; } // AWAITING_BANK_CONFIRMATION still counts as open
+  function calcKey(c) {
+    return JSON.stringify([c.horizon, c.level, c.lossLimitM, c.forwardRate, c.stressedOverride, c.deliverableOverride]);
+  }
+  function sentCase(s) {
+    var key = calcKey(s.calc);
+    return s.policyCases.filter(function (pc) { return calcKey(pc.calc) === key; })[0] || null;
+  }
+  function canSee(screen) { return ACCESS[state.role].indexOf(screen) >= 0; }
+
+  // ---------------------------------------------------------------- render root
+  function render() {
+    var s = slice();
+    document.getElementById('sel-dataset').value = state.datasetId;
+    document.getElementById('sel-role').value = state.role;
+    document.getElementById('asof').textContent = 'As of Day ' + s.data.asOf.day + ' · ' + s.data.entity;
+    if (state.role !== 'BANK' && !canSee(state.screen)) state.screen = 'dashboard';
+    renderNav();
+    var main = document.getElementById('main');
+    if (state.role === 'BANK') { main.innerHTML = bankRoleView(); return; }
+    var a = view();
+    var html = {
+      dashboard: dashboardView, import: function () { return placeholderView(2); }, exposure: exposureView,
+      banks: function () { return placeholderView(4); }, settlement: settlementView, exceptions: exceptionsView, audit: auditView
+    }[state.screen](a);
+    if (!storageOk) html = '<div class="note">Browser storage is unavailable: changes will be lost when the page closes.</div>' + html;
+    main.innerHTML = html;
+    if (state.screen === 'exposure') renderCalcResult();
+  }
+  function renderNav() {
+    var nav = document.getElementById('nav');
+    if (state.role === 'BANK') {
+      nav.innerHTML = '<div class="role-note">Partner bank role: FXShield screens are not shown to the bank.</div>';
+      return;
+    }
+    nav.innerHTML = SCREENS.filter(function (x) { return canSee(x.id); }).map(function (x) {
+      return '<button type="button" data-action="nav" data-screen="' + x.id + '" class="' + (state.screen === x.id ? 'active' : '') + '">' +
+        '<span class="num">' + x.n + '</span>' + esc(x.label) + '</button>';
+    }).join('') + '<div class="role-note">Signed in as <b>' + esc(ROLE_LABEL[state.role]) + '</b> (simulated).' +
+      (state.role === 'CFO' ? ' Approvals are on the Dashboard.' : '') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- 1 Dashboard
+  function dashboardView(a) {
+    var k = a.kpis, s = slice();
+    var outcomeLabel = k.outcomeKind === 'ACTUAL' ? 'Actual VND (bank-recorded)' : 'Projected VND outcome';
+    var cards = [
+      kpi('Net USD exposure', usd(k.netUsd), esc(a.exposure.byObligation.map(function (o) { return o.id; }).join(', ')) || 'No obligations'),
+      kpi('Forward cover', fmt.num(k.coverPct, 1) + '%', usd(a.exposure.hedgedUsd) + ' hedged'),
+      kpi('Unhedged USD', usd(k.residualUsd), 'Open to market moves'),
+      kpi('Budget VND', vndM(k.budgetVnd), 'At budget rate'),
+      kpi(k.minBalanceUsd < 0 ? 'USD shortfall' : 'Lowest USD balance', usd(k.minBalanceUsd),
+        k.minBalanceDay == null ? 'Opening balance' : 'On ' + day(k.minBalanceDay), k.minBalanceUsd < 0),
+      kpi('Open exceptions', String(k.openExceptions), k.highExceptions + ' HIGH', k.highExceptions > 0),
+      k.outcomeVnd == null
+        ? kpi('Projected VND outcome', 'Pending', k.status === 'AWAITING_DECISION' ? 'Awaiting CFO decision' : esc(k.status))
+        : (k.pendingBankConfirmation
+          ? kpi('Projected VND outcome', vndM(k.outcomeVnd), 'Path ' + a.path + ', pending bank confirmation · vs budget ' + fmt.signedM(k.varianceVnd) + 'm')
+          : kpi(outcomeLabel, vndM(k.outcomeVnd), 'vs budget ' + fmt.signedM(k.varianceVnd) + 'm · ' + (a.path === 'NONE' ? 'standard' : 'Path ' + a.path)))
+    ];
+    var open = a.exceptions.filter(isOpen);
+    var top = open.slice(0, 3);
+    return '<h1>Dashboard</h1><p class="lede">' + esc(s.data.name) + '</p>' +
+      '<div class="kpis">' + cards.join('') + '</div>' +
+      '<div class="grid-2">' +
+        '<div class="card"><div class="card-head"><h2>USD maturity ladder</h2><span class="muted small">Cumulative USD balance across banks</span></div>' +
+          ladderChart(a.ladder) + '</div>' +
+        '<div class="card"><div class="card-head"><h2>Top exceptions</h2><span class="muted small">' + open.length + ' open · ' +
+          (a.exceptions.length - open.length) + ' resolved</span></div>' +
+          (top.length ? top.map(function (e) { return exceptionCard(e, true); }).join('') : '<p class="muted">No open exceptions.</p>') +
+          (state.role === 'ACCOUNTANT' && open.length ? '<button type="button" class="btn btn-ghost btn-sm" data-action="nav" data-screen="exceptions">All exceptions</button>' : '') +
+        '</div>' +
+      '</div>' +
+      approvalsPanel(a);
+  }
+  function kpi(label, value, sub, alert) {
+    return '<div class="kpi' + (alert ? ' alert' : '') + '"><div class="k-label">' + esc(label) + '</div>' +
+      '<div class="k-value num">' + value + '</div><div class="k-sub">' + sub + '</div></div>';
+  }
+  function ladderChart(l) {
+    var cols = [{ label: 'Opening', balanceUsd: l.openingUsd, opening: true }].concat(l.days.map(function (d) {
+      return { label: day(d.day), balanceUsd: d.balanceUsd, inflowUsd: d.inflowUsd, outflowUsd: d.outflowUsd };
+    }));
+    // Geometry only: scale bars to a 180px chart; positive above the axis, negative (shortfall) below.
+    var H = 180, maxPos = 0, maxNeg = 0;
+    cols.forEach(function (c) { maxPos = Math.max(maxPos, c.balanceUsd); maxNeg = Math.max(maxNeg, -c.balanceUsd); });
+    var span = Math.max(maxPos + maxNeg, 1), posH = Math.round(H * maxPos / span), negH = H - posH;
+    var html = '<div class="ladder">' + cols.map(function (c) {
+      var short = c.balanceUsd < 0;
+      var h = Math.round(H * Math.abs(c.balanceUsd) / span);
+      var bar = '<div class="lbar' + (short ? ' short' : '') + (c.opening ? ' open' : '') + '" style="height:' + h + 'px"></div>';
+      var val = '<div class="lval' + (short ? ' short' : '') + '">' + (short ? 'Shortfall ' : '') + usd(c.balanceUsd) + '</div>';
+      return '<div class="lcol">' + (short ? '' : val) +
+        '<div class="pos" style="height:' + posH + 'px">' + (short ? '' : bar) + '</div>' +
+        '<div class="neg" style="height:' + negH + 'px">' + (short ? bar : '') + '</div>' + (short ? val : '') +
+        '<div class="llabel">' + esc(c.label) + '</div>' +
+        (c.opening ? '<div class="lflows">All banks</div>' :
+          '<div class="lflows">In ' + usd(c.inflowUsd) + '<br>Out ' + usd(c.outflowUsd) + '</div>') +
+        '</div>';
+    }).join('') + '</div>';
+    return html + '<div class="legend"><span><i class="sw" style="background:var(--accent)"></i>USD balance</span>' +
+      '<span><i class="sw" style="background:#000"></i>Shortfall (negative balance)</span>' +
+      '<span>Receipts are counted before deliveries on the same day.</span></div>';
+  }
+
+  // ---------------------------------------------------------------- CFO approvals panel
+  function approvalsPanel(a) {
+    var s = slice(), isCfo = state.role === 'CFO', items = [];
+    // Maturity-option case
+    if (a.options.mismatchUsd > 0 && !s.data.settledPath) {
+      var pa = a.options.paths[0], pb = a.options.paths[1];
+      if (!s.choice) {
+        items.push('<div class="approval pending"><div class="ex-head">' + badge('PENDING') +
+          '<span class="ex-title">Maturity mismatch ' + usd(a.options.mismatchUsd) + ' on ' + day(a.options.day) + '</span></div>' +
+          '<div class="ex-msg">The forward delivers before the delayed receipt (' + day(a.options.newReceiptDay) + '). Choose how the gap is covered.</div>' +
+          '<div class="table-wrap"><table><tr><th></th><th class="r">Path A (spot)</th><th class="r">Path B (swap)</th></tr>' +
+          '<tr><td>Base VND outcome</td><td class="r">' + vndM(pa.baseVnd) + '</td><td class="r">' + vndM(pb.baseVnd) + '</td></tr>' +
+          (pa.scenarios.length ? '<tr><td>1m bad move down (−' + fmt.num(pa.scenarios[1].pct, 1) + '%)</td><td class="r">' +
+            vndM(pa.scenarios[1].downVnd) + '</td><td class="r">' + vndM(pb.scenarios[1].downVnd) + '</td></tr>' : '') +
+          '</table></div>' +
+          (isCfo ? '<div class="btn-row"><button type="button" class="btn" data-action="choose-path" data-path="A">Choose Path A (spot)</button>' +
+            '<button type="button" class="btn" data-action="choose-path" data-path="B">Choose Path B (request swap from bank)</button></div>'
+            : '<div class="note">Waiting for the CFO. Switch role to CFO to decide.</div>') +
+          '<div class="note">Numbers only. FXShield does not choose for you; the CFO decides. Path B is requested on the bank\'s own platform – FXShield does not execute trades.</div></div>');
+      } else {
+        var pend = a.kpis.pendingBankConfirmation;
+        items.push('<div class="approval' + (pend ? ' pending' : '') + '"><div class="ex-head">' + badge('DECIDED', 'ok') +
+          (pend ? statusBadge('AWAITING_BANK_CONFIRMATION') : '') + '<span class="ex-title">' + esc(PATH_LABEL[s.choice]) + '</span></div>' +
+          (pend ? '<div class="ex-msg">Projected ' + vndM(a.kpis.outcomeVnd) + ' – Path B, pending bank confirmation. The mismatch stays open until a matching swap confirmation is imported.</div>' : '') +
+          '<div class="ex-meta">Chosen by CFO: ' + when(s.choiceAt) + ' · settlement uses this path (' + vndM(a.kpis.outcomeVnd) + ')</div></div>');
+      }
+    }
+    // Policy cases sent by the accountant
+    s.policyCases.forEach(function (pc) {
+      var r = E.policyCover(E.policyInputs(s.data, calcOpts(pc.calc)));
+      var pending = pc.status === 'PENDING';
+      items.push('<div class="approval' + (pending ? ' pending' : '') + '"><div class="ex-head">' + badge(pc.status, pending ? 'PENDING' : 'ok') +
+        '<span class="ex-title">Policy cover ' + badge(r.status) + ' – ' + esc(pc.id) + '</span></div>' +
+        '<div class="ex-msg">' + esc(r.explanation) + '</div>' +
+        '<div class="ex-meta">Required ' + usd(r.requiredCoverUsd) + ' · existing ' + usd(r.existingCoverUsd) + ' · deliverable ' +
+          usd(r.deliverableUsd) + ' · sent ' + when(pc.sentAt) + (pc.decidedAt ? ' · decided ' + when(pc.decidedAt) : '') + '</div>' +
+        (isCfo && pending ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-action="policy-decision" data-id="' + esc(pc.id) + '" data-decision="ACKNOWLEDGED">Acknowledge residual risk at cap</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-action="policy-decision" data-id="' + esc(pc.id) + '" data-decision="RETURNED">Return to accountant</button></div>' : '') +
+        '</div>');
+    });
+    // Exceptions sent to CFO
+    Object.keys(s.escalations).forEach(function (id) {
+      var esc_ = s.escalations[id], ex = a.exceptions.filter(function (e) { return e.id === id; })[0];
+      if (!ex) return;
+      var pending = !esc_.ackAt;
+      items.push('<div class="approval' + (pending ? ' pending' : '') + '"><div class="ex-head">' + badge(ex.severity) +
+        '<span class="ex-title">' + esc(ex.type) + '</span>' + statusBadge(ex.status) + (pending ? badge('PENDING') : badge('ACKNOWLEDGED', 'ok')) + '</div>' +
+        '<div class="ex-msg">' + esc(ex.message) + '</div><div class="ex-meta">Sent by Treasury accountant: ' + when(esc_.at) + (esc_.ackAt ? ' · acknowledged ' + when(esc_.ackAt) : '') + '</div>' +
+        (isCfo && pending ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-action="ack-exception" data-id="' + esc(id) + '">Acknowledge</button></div>' : '') +
+        '</div>');
+    });
+    return '<div class="card"><div class="card-head"><h2>CFO approvals</h2><span class="muted small">' +
+      (isCfo ? 'Decisions are written to the audit log with role and time' : 'Read-only for ' + esc(ROLE_LABEL[state.role])) + '</span></div>' +
+      (items.length ? items.join('') : '<p class="muted">Nothing waiting for the CFO.</p>') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- 3 Exposure & hedge policy
+  function exposureView(a) {
+    var s = slice(), d = s.data;
+    var staleIds = {};
+    a.exceptions.forEach(function (e) { if (e.type === 'STALE_RATE') e.sourceIds.forEach(function (id) { staleIds[id] = true; }); });
+    var oblRows = d.obligations.map(function (o) {
+      var x = a.exposure.byObligation.filter(function (b) { return b.id === o.id; })[0];
+      return '<tr><td><b>' + esc(o.id) + '</b><div class="muted small">' + esc(o.counterparty) + ' · ' + esc(o.erpRef) + '</div></td>' +
+        '<td>' + esc(o.direction) + '</td>' +
+        '<td>' + o.schedule.map(function (sc) { return day(sc.day) + ': ' + usd(sc.usd) + ' <span class="muted small">(' + esc(sc.receivingBank || '') + ')</span>'; }).join('<br>') + '</td>' +
+        '<td class="r">' + usd(x.usd) + '</td><td class="r">' + rate(x.budgetRate) + '</td><td class="r">' + vndM(x.budgetVnd) + '</td>' +
+        '<td class="r">' + usd(x.hedgedUsd) + '</td><td class="r">' + fmt.num(x.coverPct, 1) + '%</td><td class="r">' + usd(x.residualUsd) + '</td></tr>' +
+        (o.changeHistory || []).map(function (c) {
+          return '<tr><td colspan="9" class="small muted">Change ' + esc(c.id) + ' on ' + day(c.day) + ' (' + esc(c.source) + '): ' +
+            c.before.map(function (b) { return day(b.day) + ' ' + usd(b.usd); }).join(' + ') + ' → ' +
+            c.after.map(function (b) { return day(b.day) + ' ' + usd(b.usd); }).join(' + ') + '</td></tr>';
+        }).join('');
+    }).join('');
+
+    return '<h1>Exposure &amp; hedge policy</h1><p class="lede">Exposure, policy cover under stress, maturity options, forwards and the rate records behind every number.</p>' +
+      '<div class="card"><h2>Exposure</h2><div class="table-wrap"><table><tr><th>Obligation</th><th>Direction</th><th>Payment schedule</th>' +
+        '<th class="r">USD</th><th class="r">Budget rate</th><th class="r">Budget VND</th><th class="r">Hedged USD</th><th class="r">Cover</th><th class="r">Unhedged USD</th></tr>' +
+        oblRows + '</table></div></div>' +
+      calcCard() +
+      optionsCard(a) +
+      forwardsCard(a) +
+      '<div class="card"><h2>Rate records</h2><div class="table-wrap"><table><tr><th>ID</th><th>Type</th><th>Use</th><th class="r">Rate</th><th>Value day</th><th>Bank</th><th>Timestamp</th><th>Source</th><th>Flags</th></tr>' +
+        d.rates.map(function (r) {
+          return '<tr><td class="mono">' + esc(r.id) + '</td><td>' + badge(r.type.replace(/_/g, ' '), 'type') + '</td><td>' + esc(r.use) + '</td>' +
+            '<td class="r">' + rate(r.rate) + '</td><td>' + day(r.day) + '</td><td>' + esc(r.bank || '–') + '</td><td class="small">' + stamp(r.timestamp) + '</td>' +
+            '<td class="small">' + esc(r.source) + '</td><td>' + (staleIds[r.id] ? badge('STALE') : '') + (r.scenario ? ' ' + badge('SCENARIO', 'info') : '') + '</td></tr>';
+        }).join('') + '</table></div>' +
+        '<div class="note">STALE = a rate still in use that is older than its limit (executable quote 15 min, other market rates 24 h). ' +
+        'SCENARIO = a future rate from the reference-case path, not yet observed on the as-of day.</div></div>';
+  }
+
+  function calcOpts(c) {
+    var bandPct = D.stressBands[c.horizon] ? D.stressBands[c.horizon][c.level] : null;
+    return {
+      stressPct: bandPct,
+      stressedRate: E.parseNumber(c.stressedOverride),
+      forwardRate: E.parseNumber(c.forwardRate),
+      lossLimitVnd: E.parseVndM(c.lossLimitM),
+      deliverableUsd: E.parseNumber(c.deliverableOverride)
+    };
+  }
+  function calcCard() {
+    var c = slice().calc, d = slice().data;
+    if (!c.forwardRate && d.forwards.length) c.forwardRate = String(d.forwards[0].rate);
+    function opt(v, label, cur) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + label + '</option>'; }
+    var bandOpts = ['typical', 'bad', 'severe'].map(function (lv) {
+      return opt(lv, lv.charAt(0).toUpperCase() + lv.slice(1) + ' (' + fmt.num(D.stressBands[c.horizon][lv], 1) + '%)', c.level);
+    }).join('');
+    return '<div class="card"><div class="card-head"><h2>Policy calculator</h2><span class="muted small">Stress measured from the budget rate</span></div>' +
+      '<div class="form-grid">' +
+        '<label class="field">Stress horizon<select data-calc="horizon">' + opt('1m', '1 month', c.horizon) + opt('3m', '3 months', c.horizon) + opt('6m', '6 months', c.horizon) + '</select></label>' +
+        '<label class="field">Stress band<select data-calc="level">' + bandOpts + '</select></label>' +
+        '<label class="field">Override stressed rate (optional)<input data-calc="stressedOverride" inputmode="decimal" placeholder="e.g. 24,700" value="' + esc(c.stressedOverride) + '"></label>' +
+        '<label class="field">Loss limit (VND m)<input data-calc="lossLimitM" inputmode="decimal" value="' + esc(c.lossLimitM) + '"></label>' +
+        '<label class="field">Forward rate<input data-calc="forwardRate" inputmode="decimal" value="' + esc(c.forwardRate) + '"></label>' +
+        '<label class="field">Override deliverable USD (optional)<input data-calc="deliverableOverride" inputmode="decimal" placeholder="receipts by maturity" value="' + esc(c.deliverableOverride) + '"></label>' +
+      '</div><div id="calc-result"></div></div>';
+  }
+  function renderCalcResult() {
+    var box = document.getElementById('calc-result');
+    if (!box) return;
+    var s = slice(), o = calcOpts(s.calc);
+    if (o.forwardRate == null || o.lossLimitVnd == null || (o.stressedRate == null && o.stressPct == null)) {
+      box.innerHTML = '<div class="note">Enter a forward rate, a loss limit and a stress band (or a stressed rate).</div>';
+      return;
+    }
+    var inp = E.policyInputs(s.data, o), r = E.policyCover(inp);
+    function cell(label, value) { return '<div class="cell"><span class="muted small">' + esc(label) + '</span><b class="num">' + value + '</b></div>'; }
+    box.innerHTML = '<div class="calc-out">' +
+      cell('Budget rate', rate(inp.budgetRate)) +
+      cell('Stressed rate' + (o.stressedRate != null ? ' (override)' : ''), rate(inp.stressedRate)) +
+      cell('Hedge maturity', day(inp.maturityDay)) +
+      cell('Deliverable USD' + (o.deliverableUsd != null ? ' (override)' : ''), usd(inp.deliverableUsd)) +
+      cell('Unhedged stressed loss', vndM(r.unhedgedLossVnd)) +
+      cell('Required cover', r.hedgeRatio == null ? '–' : fmt.pct(r.hedgeRatio)) +
+      cell('Required USD', usd(r.requiredCoverUsd)) +
+      cell('Existing cover', usd(r.existingCoverUsd)) +
+      cell('Additional cover', usd(r.additionalCoverUsd)) +
+      '</div><p>' + badge(r.status) + (r.escalateTo ? ' ' + badge('Escalate to ' + r.escalateTo, 'info') : '') + ' ' + esc(r.explanation) + '</p>' +
+      '<div class="formula">' + esc(r.formula) + ' · USD rounded up to 1,000 · capped by deliverable USD</div>' +
+      (r.status === 'INFEASIBLE' ? sendPolicyRow(s) : '');
+  }
+
+  function sendPolicyRow(s) {
+    var pc = sentCase(s);
+    if (!pc) {
+      return state.role === 'ACCOUNTANT' ? '<div class="btn-row"><button type="button" class="btn" data-action="send-policy">Send to CFO</button></div>' : '';
+    }
+    return '<div class="btn-row">' + (state.role === 'ACCOUNTANT' ? '<button type="button" class="btn" data-action="send-policy" disabled>Send to CFO</button>' : '') +
+      '<span class="sent-label">' + esc(D.sentLabel(s.data.asOf.day, pc.sentAt)) + ' · ' + esc(pc.id) + ' ' + statusBadge(pc.status) +
+      (pc.decidedAt ? ' <span class="muted small">CFO decision: ' + when(pc.decidedAt) + '</span>' : '') + '</span></div>';
+  }
+  function optionsCard(a) {
+    var o = a.options, s = slice();
+    if (!o.mismatchUsd) return '<div class="card"><h2>Maturity options</h2><p class="muted">' + esc(o.note) + '</p></div>';
+    var pa = o.paths[0], pb = o.paths[1];
+    function legs(p) {
+      if (!p.available) return '<span class="muted">' + esc(p.message) + '</span>';
+      return p.legs.map(function (l) {
+        return esc(l.side) + ' ' + usd(l.usd) + ' ' + day(l.day) + ' @ ' + rate(l.rate) + ' <span class="muted small">(' + esc(l.kind) + ', ' + esc(l.bank) + ')</span>';
+      }).join('<br>');
+    }
+    var rows = '<tr><td><b>Base</b></td><td class="r"><b>' + vndM(pa.baseVnd) + '</b></td><td class="r"><b>' + vndM(pb.baseVnd) + '</b></td></tr>';
+    pa.scenarios.forEach(function (sc, i) {
+      var sb = pb.scenarios[i];
+      rows += '<tr><td>1m ' + esc(sc.band) + ' – USD/VND down ' + fmt.num(sc.pct, 1) + '%</td><td class="r">' + vndM(sc.downVnd) + '</td><td class="r">' + vndM(sb.downVnd) + '</td></tr>' +
+        '<tr><td>1m ' + esc(sc.band) + ' – USD/VND up ' + fmt.num(sc.pct, 1) + '%</td><td class="r">' + vndM(sc.upVnd) + '</td><td class="r">' + vndM(sb.upVnd) + '</td></tr>';
+    });
+    var status = s.data.settledPath ? badge('SETTLED – Path ' + s.data.settledPath, 'ok')
+      : (s.choice ? badge('CFO chose Path ' + s.choice, 'ok') : badge('Awaiting CFO decision', 'PENDING'));
+    return '<div class="card"><div class="card-head"><h2>Maturity options</h2>' + status + '</div>' +
+      '<p>Mismatch ' + usd(o.mismatchUsd) + ' on ' + day(o.day) + '; delayed receipt arrives ' + day(o.newReceiptDay) + '.</p>' +
+      '<div class="table-wrap"><table><tr><th>Legs</th><th>' + esc(pa.label) + '</th><th>' + esc(pb.label) + '</th></tr>' +
+      '<tr><td class="muted small">Trades for the mismatched amount</td><td>' + legs(pa) + '</td><td>' + legs(pb) + '</td></tr></table></div>' +
+      '<h3>VND outcome of the whole invoice under 1-month moves</h3>' +
+      '<div class="table-wrap"><table><tr><th>Scenario</th><th class="r">Path A (spot)</th><th class="r">Path B (swap)</th></tr>' + rows + '</table></div>' +
+      '<div class="note">' + esc(o.assumptions) + ' Bank conversion keeps its spread to the benchmark. Numbers only: FXShield does not choose a path.</div></div>';
+  }
+
+  function forwardsCard(a) {
+    var d = slice().data;
+    return '<div class="card"><h2>Forward portfolio</h2><div class="table-wrap"><table><tr><th>ID</th><th>Bank</th><th>Side</th><th class="r">USD</th><th class="r">Rate</th>' +
+      '<th>Trade day</th><th>Value day</th><th>Allocated to</th><th>Confirmation</th><th>Signatory</th><th>Check</th></tr>' +
+      d.forwards.map(function (f) {
+        var others = {}; for (var k in d) others[k] = d[k];
+        others.forwards = d.forwards.filter(function (x) { return x.id !== f.id; });
+        var v = E.validateConfirmation(f, others);
+        return '<tr><td><b>' + esc(f.id) + '</b></td><td>' + esc(f.bank) + '</td><td>' + esc(f.side) + '</td><td class="r">' + usd(f.usd) + '</td>' +
+          '<td class="r">' + rate(f.rate) + '</td><td>' + day(f.tradeDay) + '</td><td>' + day(f.valueDay) + '</td><td>' + esc(f.obligationId) + '</td>' +
+          '<td class="mono">' + esc(f.confirmationRef) + '</td><td class="small">' + esc(f.authorisedSignatory) + '</td>' +
+          '<td>' + (v.valid ? badge('VALID', 'ok') : badge('INVALID', 'bad') + '<div class="small">' + esc(v.errors.map(function (e) { return e.message; }).join(' ')) + '</div>') + '</td></tr>';
+      }).join('') + '</table></div></div>';
+  }
+
+  // ---------------------------------------------------------------- 5 Settlement & variance
+  function settlementView(a) {
+    var head = '<h1>Settlement &amp; variance</h1>';
+    if (!a.path) {
+      return head + '<div class="card"><h2>Awaiting CFO decision</h2><p>A maturity mismatch of ' + usd(a.options.mismatchUsd) + ' on ' + day(a.options.day) +
+        ' is open. Settlement uses the path the CFO chooses on the Dashboard (Path A spot or Path B term-change swap).</p></div>';
+    }
+    var st = a.settlement;
+    if (!st.ok) return head + '<div class="card result-bad">' + esc(st.message) + '</div>';
+    var b = a.bridge;
+    var source = st.postingsSource === 'bank'
+      ? badge('Bank postings', 'info') + ' <span class="muted small">Matched against postings received from the banks</span>'
+      : badge('Simulated postings', 'warn') + ' <span class="muted small">No bank postings yet – postings assumed equal to rate × amount</span>';
+    var rows = st.postingChecks.map(function (c) {
+      return '<tr class="' + (c.status === 'DIFFERENCE' ? 'row-diff' : '') + '"><td class="mono">' + esc(c.ref) + '</td><td>' + esc(c.kind === 'CHARGE' ? 'charge' : c.legKind) + '</td>' +
+        '<td>' + esc(c.bank) + '</td><td>' + day(c.day) + '</td><td class="r">' + (c.usd ? usd(c.usd) : '–') + '</td><td class="r">' + rate(c.rate) + '</td>' +
+        '<td class="r">' + vndM(c.expectedVnd) + '</td><td class="r">' + (c.postedVnd == null ? 'Missing' : vndM(c.postedVnd)) + '</td>' +
+        '<td class="r">' + (c.diffVnd == null ? '–' : fmt.signedM(c.diffVnd)) + '</td><td>' + badge(c.status) + '</td>' +
+        '<td class="small">' + esc(c.description || '') + '</td></tr>';
+    }).join('');
+    var checks = a.exceptions.filter(function (e) { return e.type === 'POSTING_DIFFERENCE' || e.type === 'FEE_REVIEW'; });
+    var pendingNote = a.kpis.pendingBankConfirmation
+      ? '<div class="card"><div class="ex-head">' + badge('Projected (pending confirmation)', 'warn') + '<span>Projected ' + vndM(a.kpis.outcomeVnd) +
+        ' – Path B, pending bank confirmation. Swap requested from the bank; numbers become final when the swap confirmation is imported.</span></div></div>' : '';
+    return head + '<p class="lede">' + esc(PATH_LABEL[a.path]) + (a.kpis.pendingBankConfirmation ? ' · Projected (pending confirmation)' : '') +
+      (slice().choiceAt && !slice().data.settledPath ? ' · chosen by CFO: ' + when(slice().choiceAt) : '') + '</p>' + pendingNote +
+      '<div class="card"><div class="card-head"><h2>Matching</h2><div>' + source + '</div></div>' +
+        '<div class="table-wrap"><table><tr><th>Leg / charge</th><th>Type</th><th>Bank</th><th>Day</th><th class="r">USD</th><th class="r">Rate</th>' +
+        '<th class="r">Expected VND</th><th class="r">Posted VND</th><th class="r">Diff (m)</th><th>Status</th><th>Bank description</th></tr>' + rows + '</table></div>' +
+        (st.unmatchedPostings.length ? '<div class="note">Postings with no matching leg: ' + esc(st.unmatchedPostings.join(', ')) + '</div>' : '') +
+      '</div>' +
+      '<div class="card"><div class="card-head"><h2>Variance bridge: budget → bank-recorded VND</h2><span class="muted small">Truncated axis: total bars do not start at zero</span></div>' +
+        '<div class="wf-summary">Explained ' + vndM(b.explainedVnd) + ' · residual ' + fmt.signedM(b.residualVnd) + 'm</div>' +
+        waterfall(a.bridgeSteps) +
+        '<div class="note">Residual = bank-recorded VND − explained VND. Market = receipts at benchmark vs budget; Forward/Swap = contract vs benchmark; Bank spread = spot and conversion rates vs benchmark.</div>' +
+      '</div>' +
+      '<div class="card"><h2>Posting checks</h2>' +
+        (checks.length ? checks.map(function (e) { return exceptionCard(e, false); }).join('') : '<p class="result-ok">All postings match rate × amount; no fee labels need review.</p>') +
+        '<div class="ex-meta">Explained ' + vndM(b.explainedVnd) + ' · bank-recorded ' + vndM(b.bankRecordedVnd) + ' · residual ' + fmt.signedM(b.residualVnd) + 'm</div>' +
+      '</div>';
+  }
+  function waterfall(steps) {
+    if (!steps.length) return '<p class="muted">No bridge available.</p>';
+    // Geometry only: map VND values to % positions on a truncated axis.
+    var vals = [];
+    steps.forEach(function (s) { vals.push(s.end); if (s.type === 'delta') vals.push(s.start); });
+    var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+    var pad = (hi - lo) * 0.25 || Math.abs(hi) * 0.01 || 1;
+    lo -= pad; hi += pad;
+    function pos(v) { return (v - lo) / (hi - lo) * 100; }
+    return '<div class="wf">' + steps.map(function (s) {
+      var left, width, cls;
+      if (s.type === 'total') { left = 0; width = pos(s.end); cls = 'total'; }
+      else {
+        left = pos(Math.min(s.start, s.end)); width = Math.abs(pos(s.end) - pos(s.start));
+        cls = s.vnd > 0 ? 'up' : (s.vnd < 0 ? 'down' : 'zero');
+      }
+      var val = s.type === 'total' ? vndM(s.vnd) : fmt.signedM(s.vnd) + 'm';
+      return '<div class="wf-row ' + s.type + '"><div class="wf-label">' + esc(s.label) + '</div>' +
+        '<div class="wf-track"><div class="wf-bar ' + cls + '" style="left:' + left.toFixed(2) + '%;width:' + width.toFixed(2) + '%"></div></div>' +
+        '<div class="wf-val">' + val + '</div></div>';
+    }).join('') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- 6 Exceptions
+  function exceptionCard(e, compact) {
+    var s = slice(), escd = s.escalations[e.id];
+    var canSend = state.role === 'ACCOUNTANT' && e.status === 'OPEN' && !escd;
+    return '<div class="ex ' + esc(e.severity) + (e.status === 'RESOLVED' ? ' resolved' : '') + '">' +
+      '<div class="ex-head">' + badge(e.severity) + '<span class="ex-title">' + esc(e.type) + '</span>' + statusBadge(e.status) +
+        (escd ? badge(escd.ackAt ? 'CFO ACKNOWLEDGED' : 'SENT TO CFO', escd.ackAt ? 'ok' : 'ESCALATED') : '') + '</div>' +
+      '<div class="ex-meta">' + day(e.day) + (e.usd != null ? ' · ' + usd(e.usd) : '') + (e.vnd != null ? ' · ' + vndM(e.vnd) : '') +
+        ' · owner ' + esc(e.owner) + ' · sources ' + esc(e.sourceIds.join(', ')) + '</div>' +
+      '<div class="ex-msg">' + esc(e.message) + '</div>' +
+      (compact ? '' : '<div class="ex-action">Next step: ' + esc(e.action) + '</div>') +
+      (canSend ? '<div class="btn-row"><button type="button" class="btn btn-ghost btn-sm" data-action="send-exception" data-id="' + esc(e.id) + '">Send to CFO</button></div>' : '') +
+      '</div>';
+  }
+  function exceptionsView(a) {
+    var open = a.exceptions.filter(isOpen);
+    var closed = a.exceptions.filter(function (e) { return !isOpen(e); });
+    return '<h1>Exceptions</h1><p class="lede">Raised by the engine from the linked records. Severity: HIGH red, MEDIUM amber, LOW grey.</p>' +
+      '<div class="card"><h2>Open (' + open.length + ')</h2>' + (open.length ? open.map(function (e) { return exceptionCard(e, false); }).join('') : '<p class="muted">No open exceptions.</p>') + '</div>' +
+      (closed.length ? '<div class="card"><h2>Resolved (' + closed.length + ')</h2>' + closed.map(function (e) { return exceptionCard(e, false); }).join('') + '</div>' : '');
+  }
+
+  // ---------------------------------------------------------------- 7 Audit log
+  var verifyResult = null;
+  function auditView() {
+    var log = slice().audit;
+    var res = '';
+    if (verifyResult) {
+      res = verifyResult.ok
+        ? '<div class="result-ok">' + esc(verifyResult.label) + ': chain intact – ' + verifyResult.checked + ' entries verified (SHA-256).</div>'
+        : '<div class="result-bad">' + esc(verifyResult.label) + ': chain broken at entry #' + verifyResult.brokenAt + ' (' + esc(verifyResult.reason) + ').</div>';
+    }
+    return '<h1>Audit log</h1><p class="lede">Append-only, SHA-256 hash-chained. Each entry stores the hash of the previous one.</p>' +
+      '<div class="card"><div class="card-head"><h2>Entries (' + log.length + ')</h2><div class="btn-row" style="margin:0">' +
+        '<button type="button" class="btn" data-action="verify-chain">Verify chain</button>' +
+        '<button type="button" class="btn btn-ghost" data-action="tamper-demo">Tamper demo (not saved)</button></div></div>' + res +
+        '<div class="table-wrap"><table><tr><th>#</th><th>Timestamp</th><th>Role</th><th>Actor</th><th>Action</th><th>Details</th><th>Hash</th><th>Prev hash</th></tr>' +
+        log.slice().reverse().map(function (r) {
+          return '<tr><td>' + r.seq + '</td><td class="small">' + (r.details && r.details.asOfDay != null ? esc(D.decisionStamp(r.details.asOfDay, r.timestamp)) : stamp(r.timestamp) + ' <span class="muted">(synthetic)</span>') + '</td><td>' + esc(r.role) + '</td><td class="mono">' + esc(r.actor) + '</td>' +
+            '<td><b>' + esc(r.action) + '</b></td><td class="mono" style="max-width:360px;word-break:break-word">' + esc(JSON.stringify(r.details)) + '</td>' +
+            '<td class="mono" title="' + esc(r.hash) + '">' + esc(r.hash.slice(0, 12)) + '…</td><td class="mono" title="' + esc(r.prevHash) + '">' + esc(r.prevHash.slice(0, 12)) + '…</td></tr>';
+        }).join('') + '</table></div>' +
+        '<div class="note">Known limit: deleting the newest entry cannot be detected without an external anchor (see docs/build-log.md).</div></div>';
+  }
+
+  // ---------------------------------------------------------------- placeholders + bank role
+  function placeholderView(n) {
+    var x = SCREENS.filter(function (sc) { return sc.n === n; })[0];
+    return '<h1>' + esc(x.label) + '</h1><div class="card placeholder">Screen ' + n + ' – ' + esc(x.label) + ' is built in a later prompt.</div>';
+  }
+  function bankRoleView() {
+    return '<div class="card bank-card"><h1>Partner bank (simulated)</h1>' +
+      '<p>SIM-BANK-A and SIM-BANK-B own and run their own trading platform. Quotes, forward and swap deals, and confirmations are made there, under the bank\'s own controls.</p>' +
+      '<p>FXShield does not execute trades, move money or hold funds. It only reads confirmations and postings that the company shares, and records the company\'s decisions.</p>' +
+      '<div class="btn-row"><button type="button" class="btn" disabled title="Available in Prompt 4">Open SIM-BANK trading platform</button></div>' +
+      '<div class="note">The simulated bank portal opens in a separate window once it is built (Prompt 4).</div></div>';
+  }
+
+  // ---------------------------------------------------------------- events
+  function act(action, el) {
+    var s = slice(), a;
+    switch (action) {
+      case 'nav':
+        state.screen = el.getAttribute('data-screen'); verifyResult = null; break;
+      case 'reset':
+        if (!window.confirm('Reset the demo? All decisions, escalations and audit entries are cleared and the datasets are restored.')) return;
+        state = freshState(state.datasetId, state.role, state.screen); verifyResult = null; break;
+      case 'choose-path':
+        if (state.role !== 'CFO') return;
+        a = view();
+        var p = el.getAttribute('data-path'), opt = a.options.paths.filter(function (x) { return x.id === p; })[0];
+        s.choice = p; s.choiceAt = nowStamp();
+        audit('MATURITY_PATH_CHOSEN', { path: p, label: PATH_LABEL[p], mismatchUsd: a.options.mismatchUsd, day: a.options.day,
+          newReceiptDay: a.options.newReceiptDay, baseVnd: opt ? opt.baseVnd : null });
+        break;
+      case 'send-exception':
+        if (state.role !== 'ACCOUNTANT') return;
+        a = view();
+        var id = el.getAttribute('data-id'), ex = a.exceptions.filter(function (e) { return e.id === id; })[0];
+        if (!ex) return;
+        s.escalations[id] = { at: nowStamp() };
+        audit('EXCEPTION_SENT_TO_CFO', { id: id, type: ex.type, severity: ex.severity, usd: ex.usd, vnd: ex.vnd, day: ex.day });
+        break;
+      case 'ack-exception':
+        if (state.role !== 'CFO') return;
+        var eid = el.getAttribute('data-id');
+        if (!s.escalations[eid]) return;
+        s.escalations[eid].ackAt = nowStamp();
+        audit('EXCEPTION_ACKNOWLEDGED', { id: eid });
+        break;
+      case 'send-policy':
+        if (state.role !== 'ACCOUNTANT' || sentCase(s)) return; // already sent with these inputs
+        var r = E.policyCover(E.policyInputs(s.data, calcOpts(s.calc)));
+        var pcId = 'PC-' + (s.policyCases.length + 1);
+        s.policyCases.push({ id: pcId, calc: clone(s.calc), status: 'PENDING', sentAt: nowStamp() });
+        audit('POLICY_CASE_SENT_TO_CFO', { id: pcId, status: r.status, reason: r.reason || null, requiredUsd: r.requiredCoverUsd,
+          deliverableUsd: r.deliverableUsd, lossLimitVnd: r.lossLimitVnd, stressedRate: r.stressedRate });
+        break;
+      case 'policy-decision':
+        if (state.role !== 'CFO') return;
+        var pid = el.getAttribute('data-id'), dec = el.getAttribute('data-decision');
+        var pc = s.policyCases.filter(function (x) { return x.id === pid; })[0];
+        if (!pc || pc.status !== 'PENDING') return;
+        pc.status = dec; pc.decidedAt = nowStamp();
+        audit('POLICY_CASE_' + dec, { id: pid });
+        break;
+      case 'verify-chain':
+        var v = E.auditVerify(s.audit);
+        verifyResult = { label: 'Saved log', ok: v.ok, checked: v.checked, brokenAt: v.brokenAt, reason: v.reason };
+        break;
+      case 'tamper-demo':
+        var copy = clone(s.audit);
+        var target = copy.length > 1 ? 1 : 0;
+        copy[target].details = { tampered: true };
+        var tv = E.auditVerify(copy);
+        verifyResult = { label: 'Tamper demo (copy with entry #' + target + ' edited, nothing saved)', ok: tv.ok, checked: tv.checked, brokenAt: tv.brokenAt, reason: tv.reason };
+        break;
+      default: return;
+    }
+    save();
+    render();
+  }
+
+  document.addEventListener('click', function (ev) {
+    var el = ev.target.closest ? ev.target.closest('[data-action]') : null;
+    if (el && !el.disabled) act(el.getAttribute('data-action'), el);
+  });
+  document.addEventListener('change', function (ev) {
+    var t = ev.target;
+    if (t.id === 'sel-dataset') { state.datasetId = t.value; verifyResult = null; save(); render(); }
+    else if (t.id === 'sel-role') { state.role = t.value; verifyResult = null; save(); render(); }
+    else if (t.getAttribute && t.getAttribute('data-calc')) {
+      slice().calc[t.getAttribute('data-calc')] = t.value; save();
+      if (t.getAttribute('data-calc') === 'horizon') render(); else renderCalcResult();
+    }
+  });
+  document.addEventListener('input', function (ev) {
+    var t = ev.target;
+    if (t.tagName === 'INPUT' && t.getAttribute('data-calc')) {
+      slice().calc[t.getAttribute('data-calc')] = t.value; save(); renderCalcResult();
+    }
+  });
+
+  render();
+})();

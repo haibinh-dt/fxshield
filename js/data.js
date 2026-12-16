@@ -12,6 +12,17 @@
     return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()) + 'T' + hhmm + ':00+07:00';
   }
 
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  // Synthetic day -> calendar date label, e.g. dayDate(45) = "15 Aug 2026".
+  function dayDate(day) {
+    var d = new Date(BASE_UTC + day * 86400000);
+    return d.getUTCDate() + ' ' + MONTHS[d.getUTCMonth()] + ' ' + d.getUTCFullYear();
+  }
+  // localIso = real local time "YYYY-MM-DDThh:mm:ss±hh:mm" (as written by the UI).
+  function localHm(localIso) { return String(localIso).slice(11, 16); }
+  function decisionStamp(day, localIso) { return 'Day ' + day + ' · ' + dayDate(day) + ' · ' + localHm(localIso) + ' local'; }
+  function sentLabel(day, localIso) { return 'Sent to CFO – Day ' + day + ' (' + dayDate(day) + '), ' + localHm(localIso) + ' local'; }
+
   var ENTITY = 'SYN-GARMENT';
 
   // Month-end USD/VND move bands, either direction, in percent (typical / bad / severe).
@@ -141,7 +152,7 @@
     ENTITY: ENTITY,
     BANKS: ['SIM-BANK-A', 'SIM-BANK-B'],
     BANNER: 'Synthetic data – decision support only – no trading, payments or advice',
-    ts: ts,
+    ts: ts, dayDate: dayDate, decisionStamp: decisionStamp, sentLabel: sentLabel,
     stressBands: stressBands,
     // Factories return a fresh copy each call, so callers can never corrupt the reference data.
     datasets: { 'REF-DELAY': refDelay, 'REF0': ref0, 'REF-POSTING': refPosting }

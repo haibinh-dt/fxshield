@@ -4,7 +4,19 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
 
 ## Bugs
 
-_None reported yet._
+### BUG-001 – Policy calculator "Send to CFO" gives no feedback (2026-12-16)
+- **Symptom:** On Exposure & hedge policy, an INFEASIBLE result shows "Send to CFO". Clicking it changed nothing
+  visible on the calculator; the button stayed active, so it looked broken and could be clicked again.
+- **How found:** Manual test by me (double-clicking index.html, Treasury accountant role, overrides 24,700 / 30 / 50,000).
+- **Root cause:** The click handler did store the case (PC-1) and write the audit entry, but the calculator result
+  was rendered only from the engine output and never looked at the stored cases. So there was no confirmation, and
+  each extra click created a duplicate case (PC-2, PC-3, …) in the CFO approvals panel.
+- **Fix:** The calculator now looks up a case already sent with the same inputs. If one exists, the button is
+  disabled and the label "Sent to CFO – Day 45 (15 Aug 2026), hh:mm local" is shown with the case id and status. The
+  click handler ignores repeat sends. The case is stored in localStorage; Reset clears it.
+- **Regression test:** R01 (UI loaded against a stub DOM in tests/run.js; also checks persistence and Reset), U01
+  (label format).
+
 
 ## Known limitations
 
@@ -18,3 +30,13 @@ _None reported yet._
   the newest entry leaves a shorter chain that is still internally valid. Detecting this needs an external anchor
   (e.g. storing the latest hash and entry count somewhere the editor cannot change), which the file:// prototype does
   not have.
+- **OVER_HEDGE in `detectExceptions` is portfolio-level only (Phase 1b decision #3, accepted for the single-invoice
+  demo).** It compares total forwards with total net exposure. A forward over-allocated to one invoice while another
+  invoice is unhedged is not flagged there; it is caught only when the confirmation is checked by
+  `validateConfirmation` (ALLOCATION_CAPPED + OVER_HEDGE, test V07).
+- **`policyInputs` simplifies multi-invoice inputs (Phase 1b decision #4, accepted for the single-invoice demo).** The
+  budget rate is the VND-weighted average across invoices, and the hedge maturity is the latest receipt across all
+  invoices + 7 days. With one invoice (INV-001) this is exact; with several invoices a per-invoice calculation would
+  be needed.
+- **Ladder opening balance (Phase 1b decision #2).** `buildLadder` defaults to 0; the UI passes the dataset's
+  `usdBalances` as `openingBalances` until Prompt 4 replaces them with Open Banking balances.
