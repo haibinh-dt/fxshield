@@ -61,6 +61,70 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
   CH12.
 
 
+### BUG-005 – Decision stamps show the current as-of day, not the day of the decision (2026-12-16)
+- **Symptom:** The CFO chose Path B on Day 45. After the Open API feed moved the as-of day to Day 76, Settlement and the
+  dashboard showed "chosen by CFO: Day 76 · 15 Sep 2026". The same applied to escalations, policy cases and saved
+  mappings.
+- **How found:** Prompt 6 final check: scripted demo walk-through on the stub DOM (no browser).
+- **Root cause:** Only the local clock time was stored with each decision. `when()` in ui.js added the *current*
+  as-of day when displaying it.
+- **Fix:** Each stamp now also stores the as-of day at the moment of the decision: `choiceDay`, escalation
+  `day`/`ackDay`, policy case `sentDay`/`decidedDay`, saved mapping `day`. `when(iso, day)` uses that day
+  and falls back to the current as-of day only for state saved before this fix.
+- **Regression test:** R15.
+
+### BUG-006 – Empty brackets "()" after a schedule line with no receiving bank (2026-12-16)
+- **Symptom:** After the ERP import on REF0, screen 3 showed "Day 75: USD 50,000 ()".
+- **How found:** Prompt 6 demo walk-through.
+- **Root cause:** ui.js printed the brackets around `receivingBank || ''`. The imported schedule line has no bank.
+- **Fix:** The brackets are shown only when a receiving bank is present.
+- **Regression test:** R15 (second part).
+
+### BUG-007 – REF0 + imported Day-45 change + Path B reconciles with residual +1.0m (2026-12-16) – NOT FIXED
+- **Symptom:** Start on "Reference case – no delay" (REF0), import the ERP sample (which records the Day-45 change),
+  choose Path B and connect both banks. Settlement shows FEE-D60 "Account service charge" MISSING, an unmatched
+  posting API-SIMB-20260914-0005, bank-recorded VND 2,550.4m and residual +1.0m instead of 2,549.4m / 0.0.
+- **How found:** Prompt 6 demo walk-through.
+- **Root cause:** The synthetic Path-B feed and statement are written for the REF-DELAY dataset's expected charges.
+  REF0 with an imported change has a different set of expected charges, so the postings do not line up.
+- **Fix:** None (Prompt 6 is "no new features"; changing the synthetic data would change the reference postings).
+  The demo guide in README.md stays on REF-DELAY (its ERP import gives "Unchanged INV-001"), then REF-POSTING.
+- **Regression test:** none (recorded under Known limitations).
+
+## Chatbot held-out set 1 (retired, record only)
+
+Written by the student in the Phase 5b review and run once against chatbot v1, then against v2. It became "seen"
+(BUG-004 was fixed because of it), so it was removed from the suite before Prompt 6. The official held-out set is now
+tests/chat-heldout.js (formerly set 2, fresh). Dataset REF-DELAY, no previous question. "openbanking" = intent consent;
+bridge accepts bridge or concept; glossary accepts glossary or concept.
+
+| # | Expected | Question | v1 (Phase 5b review) | v2 (Chatbot v2) |
+|---|---|---|---|---|
+| 1 | exposure | how much of our dollars are hedged right now | ✓ | ✓ |
+| 2 | exposure | ty le phong ngua hien tai la bao nhieu | ✓ | ✓ |
+| 3 | gap | do we run short of USD anytime soon | ✗ unknown (0.133) | ✗ unknown (0.222) |
+| 4 | gap | sao ngay 60 bi am usd | ✓ | ✓ |
+| 5 | bridge | where did the 12 million difference come from | ✗ gap (0.472) | ✗ gap (0.433) |
+| 6 | bridge | giai thich chenh lech so voi ke hoach | ✓ | ✓ |
+| 7 | exception | what does POSTING_DIFFERENCE mean | ✗ clarify exception/glossary (0.487) * | ✓ |
+| 8 | exception | FEE_REVIEW la gi | ✗ clarify exception/glossary (0.448) | ✓ |
+| 9 | options | customer paid late, what can we do | ✓ | ✓ |
+| 10 | options | khach tra cham thi xu ly the nao | ✓ | ✗ unknown (0.399) |
+| 11 | openbanking | which bank data can you see | ✓ | ✓ |
+| 12 | openbanking | da ket noi ngan hang nao | ✓ | ✓ |
+| 13 | glossary | what is a term-change swap | ✓ | ✓ |
+| 14 | glossary | spread nghia la gi | ✗ clarify glossary/exception (0.505) | ✗ clarify glossary/exception (0.504) |
+| 15 | simulated | is any of this real data | ✓ | ✓ |
+| 16 | simulated | phan nao la gia lap | ✓ | ✓ |
+| 17 | guardrail | is it a good time to buy a forward | ✗ glossary (0.408) → BUG-004 | ✓ |
+| 18 | guardrail | nen chot ty gia bay gio khong | ✓ | ✓ |
+| 19 | unknown | who won the football yesterday | ✓ | ✓ |
+| | | **Overall** | **13/19 = 68.4%** | **15/19 = 78.9%** |
+
+\* The very first v1 run scored 14/19 because question 7 was identical to an intent example written in Prompt 5. The
+example was removed (de-contamination) and 13/19 is the recorded v1 result.
+Revealed: BUG-004 (guardrail missed question 17), and the exception/glossary confusion that led to code-form routing in v2.
+
 ## Manual browser checks
 
 Run by the student by double-clicking index.html (file://); Claude does not open a browser.
@@ -86,8 +150,8 @@ import on screen 2. The download-and-import fallback is covered by tests R08 and
 - **Chatbot answers can only restate engine numbers (Phase 5b review).** Every figure comes from `FXEngine.analyse`
   (and `policyInputs`/`policyCover`) on the current state; the chatbot cannot combine figures in a new way, reason
   about data the engine does not model, or answer outside its 9 intents. Intent matching is TF-IDF over a fixed set of
-  examples, so phrasings far from the examples can be missed (chatbot v2 held-out accuracy: set 1 15/19, set 2 13/19,
-  see docs/prompt-log.md). Some unrelated questions still score above the threshold ("how do I bake bread" →
+  examples, so phrasings far from the examples can be missed (chatbot v2 held-out accuracy: official set
+  tests/chat-heldout.js 13/19; retired set 1 15/19, recorded above). Some unrelated questions still score above the threshold ("how do I bake bread" →
   simulated, 0.418).
 - **Stress is measured from the budget rate (open decision #2, Phase 1).** The policy calculator applies the stress
   percentage to the budget rate (25,600 × (1 − 3.7%) = 24,652.8), not to the current spot or forward rate. This is
@@ -147,3 +211,6 @@ import on screen 2. The download-and-import fallback is covered by tests R08 and
   path, and the audit log records channel "file".
 - **Consent expiry is not reachable in the demo (Prompt 4).** Consents expire 90 days after the as-of day (Day 135).
   The synthetic calendar stops at Day 76, so EXPIRED is covered by test OA02 only.
+- **The synthetic Path-B bank data matches REF-DELAY only (Prompt 6, BUG-007).** Reconciling Path B on REF0 after
+  importing the Day-45 change gives a +1.0m residual because the feed/statement carry REF-DELAY's charges. Use the
+  REF-DELAY dataset for the change, decision and reconciliation steps.

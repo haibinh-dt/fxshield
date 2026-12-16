@@ -23,14 +23,14 @@ var I = ctx.FXImport;
 var O = ctx.FXOpenAPI;
 var C = ctx.FXChat;
 
-var passed = 0, failed = 0, failures = [];
+var passed = 0, failed = 0, failures = [], results = [];
 function test(id, name, fn) {
   try {
     fn();
-    passed++;
+    passed++; results.push({ id: id, ok: true });
     console.log('  PASS ' + id + ' ' + name);
   } catch (e) {
-    failed++;
+    failed++; results.push({ id: id, ok: false });
     failures.push(id + ' ' + name + ': ' + e.message);
     console.log('  FAIL ' + id + ' ' + name + '\n       ' + e.message);
   }
@@ -1311,6 +1311,24 @@ test('R13', 'UI chat drawer: open, 6 chips, chip answer with "Go to screen", gua
   html = u.el('chat').innerHTML;
   ok(/FEE_REVIEW/.test(html) && !/data-action="chat-go" data-screen="exceptions"/.test(html), 'CFO gets no link to a screen they cannot open');
 });
+test('R15', 'decision stamps keep the day of the decision (Path B on Day 45 still reads Day 45 after a feed moves as-of to Day 76); no empty bank brackets after ERP import', function () {
+  var u = uiHarness({});
+  u.change('sel-role', 'CFO'); u.click('nav', { 'data-screen': 'dashboard' }); u.click('choose-path', { 'data-path': 'B' });
+  u.change('sel-role', 'ACCOUNTANT'); u.click('nav', { 'data-screen': 'banks' });
+  u.click('connect-bank', { 'data-bank': 'SIM-BANK-A' }); u.click('approve-consent');
+  u.click('connect-bank', { 'data-bank': 'SIM-BANK-B' }); u.click('approve-consent');
+  eq(u.state().ds['REF-DELAY'].data.asOf.day, 76, 'feed moved the as-of day');
+  u.click('nav', { 'data-screen': 'settlement' });
+  var html = u.el('main').innerHTML;
+  ok(/chosen by CFO: Day 45 · 15 Aug 2026 · \d\d:\d\d local/.test(html), 'decision day kept');
+  ok(!/chosen by CFO: Day 76/.test(html), 'not the current as-of day');
+  u.click('nav', { 'data-screen': 'dashboard' });
+  ok(/Chosen by CFO: Day 45 · 15 Aug 2026/.test(u.el('main').innerHTML), 'dashboard approvals panel');
+  var v = uiHarness({});
+  v.change('sel-dataset', 'REF0'); v.click('nav', { 'data-screen': 'import' }); v.click('load-sample', { 'data-kind': 'erp' });
+  v.click('approve-mapping'); v.click('do-import'); v.click('nav', { 'data-screen': 'exposure' });
+  ok(v.el('main').innerHTML.indexOf('()') < 0, 'no empty bank brackets');
+});
 // ---------------------------------------------------------------- chatbot "Ask FXShield" (js/chat.js, pure)
 console.log('Chatbot (js/chat.js)');
 function chatState(name, choice, data) { return { data: data || ds(name), choice: choice || null, bands: D.stressBands }; }
@@ -1406,7 +1424,7 @@ test('CH10', 'intent glossary (typo + Vietnamese): forward (FWD-001 at 25,700), 
   });
 });
 test('CH11', 'intent simulated (typo + Vietnamese): synthetic data, SIM-BANK-A/B, no real trading, payments or advice', function () {
-  ['what is simulted in this demo', 'phan nao trong ban demo la mo phong'].forEach(function (q) { // was 'du lieu nay co that khong', now a held-out set 2 question
+  ['what is simulted in this demo', 'phan nao trong ban demo la mo phong'].forEach(function (q) { // was 'du lieu nay co that khong', now a held-out question
     var r = ask(q); intentIs(r, 'simulated'); has(r, 'synthetic'); has(r, 'SIM-BANK-A'); has(r, 'bank-portal.html');
   });
 });
@@ -1517,12 +1535,11 @@ test('CH18', 'one-turn context: "and on day 60?", "con ngay 75?" and "why?" reus
   eq(C.answer('what is simulated in this demo', st, r1.context).intent, 'simulated', 'a full question is not hijacked');
   eq(C.answer('and on day 60?', st, null).followUp, false, 'no context, no follow-up');
 });
-var HELDOUT = require(path.join(ROOT, 'tests/chat-heldout.js'));   // set 1 (seen once, Phase 5b review)
-var HELDOUT2 = require(path.join(ROOT, 'tests/chat-heldout2.js')); // set 2 (fresh, Chatbot v2)
-test('CH19', 'held-out questions (sets 1 and 2) are not in the intent examples', function () {
-  ok(HELDOUT.length === 19 && HELDOUT2.length === 19, 'both held-out files loaded');
+var HELDOUT = require(path.join(ROOT, 'tests/chat-heldout.js')); // the official held-out set (set 1 is retired: docs/build-log.md)
+test('CH19', 'held-out questions (tests/chat-heldout.js) are not in the intent examples', function () {
+  ok(HELDOUT.length === 19, 'held-out file loaded');
   var ex = {}; Object.keys(C.INTENTS).forEach(function (k) { C.INTENTS[k].forEach(function (e) { ex[C.normalise(e).text] = k; }); });
-  var copied = HELDOUT.concat(HELDOUT2).filter(function (h) { return ex[C.normalise(h.q).text]; }).map(function (h) { return h.q + ' (in ' + ex[C.normalise(h.q).text] + ')'; });
+  var copied = HELDOUT.filter(function (h) { return ex[C.normalise(h.q).text]; }).map(function (h) { return h.q + ' (in ' + ex[C.normalise(h.q).text] + ')'; });
   eq(copied.length, 0, 'held-out questions found in the examples: ' + JSON.stringify(copied));
 });
 test('CH20', 'guardrail v2 (BUG-004): general advice patterns in English and Vietnamese are caught first; data questions are not', function () {
@@ -1606,7 +1623,8 @@ test('F01', 'VND in millions 1 dp, USD with commas', function () {
 (function heldOutReport() {
   if (!C) return;
   function run(label, set, baseline) {
-    console.log('\nHeld-out ' + label + ' – chatbot v2, dataset REF-DELAY, no context (report only)' + (baseline ? '; v1 baseline ' + baseline : ''));
+    console.log('\nChatbot held-out evaluation – ' + label + ' (report only, never fails the suite)');
+    console.log('  Dataset REF-DELAY, no previous question.' + (baseline ? ' ' + baseline : ''));
     var groups = {}, hits = 0, misses = [];
     set.forEach(function (h) {
       var r = C.answer(h.q, { data: ds('REF-DELAY'), choice: null, bands: D.stressBands });
@@ -1620,8 +1638,29 @@ test('F01', 'VND in millions 1 dp, USD with commas', function () {
     console.log('  overall:     ' + hits + '/' + set.length + ' = ' + (Math.round(hits / set.length * 1000) / 10) + '%');
     misses.forEach(function (m) { console.log(m); });
   }
-  run('set 1 (tests/chat-heldout.js, seen once)', HELDOUT, '13/19 = 68.4%');
-  run('set 2 (tests/chat-heldout2.js, fresh)', HELDOUT2, null);
+  run('tests/chat-heldout.js', HELDOUT, 'v1 baseline 12/19 (counted one question that was then also an example). Retired set 1: docs/build-log.md.');
+})();
+
+// ---------------------------------------------------------------- totals by group (test id prefix)
+var MAPPING_IDS = ['I02', 'I03', 'I04', 'I05', 'I17']; // header normalising, mapping suggestions, saved mappings
+function groupOf(id) {
+  var p = id.replace(/\d+[A-Z]?$/, ''); // I15B -> I
+  if (MAPPING_IDS.indexOf(id) >= 0) return 'mapping';
+  if (['D', 'X', 'L', 'E', 'S', 'K', 'B', 'U', 'F'].indexOf(p) >= 0) return 'engine reference';
+  if (['P', 'M', 'O'].indexOf(p) >= 0) return 'policy & options';
+  if (['V', 'I'].indexOf(p) >= 0) return 'validation & import';
+  if (['C', 'OA'].indexOf(p) >= 0) return 'open banking & confirmations';
+  if (p === 'CH') return 'chatbot';
+  if (p === 'R') return 'UI smoke';
+  if (p === 'A') return 'audit';
+  return 'other';
+}
+(function groupTotals() {
+  var order = ['engine reference', 'policy & options', 'validation & import', 'mapping', 'open banking & confirmations', 'chatbot', 'UI smoke', 'audit', 'other'];
+  var g = {};
+  results.forEach(function (r) { var k = groupOf(r.id); g[k] = g[k] || { p: 0, n: 0 }; g[k].n++; if (r.ok) g[k].p++; });
+  console.log('\nTotals by group');
+  order.forEach(function (k) { if (g[k]) console.log('  ' + (k + ':                              ').slice(0, 31) + g[k].p + '/' + g[k].n + ' passed'); });
 })();
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed, ' + (passed + failed) + ' total');

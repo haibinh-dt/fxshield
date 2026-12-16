@@ -425,3 +425,34 @@ one shared constant … Do not tune to set 2."
 - Result: 142 passed, 0 failed, 142 total.
 
 **What I changed:** What I changed: Asked only for general fixes justified on their own (broader advice patterns as a safety fix, exception codes treated as entities, synonym groups), then measured on a second held-out set written after the fixes were specified. Results: guardrail 4/4 on both sets; set 1 rose from 13/19 to 15/19, and the fresh set 2 scored 13/19 (68.4%). The AI again found one of my questions duplicated in its examples and removed it, and one set-1 question regressed after that removal, which I recorded rather than hid. I stopped iterating here: further fixes would have meant tuning to set 2, so the remaining misses (unusual phrasings, an off-topic question answered as "simulated") are listed as limitations.
+
+## 2026-12-16 – Held-out restructure + Prompt 6 (final check and evidence pack)
+
+**Prompt (short quote):** "Before Prompt 6: keep only one held-out test in the suite. Make tests/chat-heldout2.js the
+official held-out set…" + "Prompt 6 – Final check and evidence pack (no new features)… Report honestly."
+
+**What was produced:**
+- Held-out restructure:
+  - `tests/chat-heldout2.js` renamed to `tests/chat-heldout.js` (official set; the old set-1 file was removed).
+  - CH19 checks the one set. The report title is "Chatbot held-out evaluation".
+  - Set 1's questions and v1/v2 results (13/19, 15/19, BUG-004) are recorded in `docs/build-log.md`.
+- `tests/run.js`: totals by group (engine reference, policy & options, validation & import, mapping,
+  open banking & confirmations, chatbot, UI smoke, audit).
+- Code audit:
+  - Nothing found for type="module", fetch(, http(s) resources, password inputs, real bank names or console.log.
+  - OTP appears only as text on the portal sign-in button. FORWARD remains only in engine confirmation labels and the
+    rejection test.
+  - Fixed: hardcoded placeholder "e.g. 24,700" in ui.js.
+- Scripted demo walk-through on the stub DOM (no browser) found:
+  - BUG-005 (fixed): decision stamps used the current as-of day (Day 76) instead of the decision day.
+  - BUG-006 (fixed): empty "()" after a schedule line with no bank.
+  - BUG-007 (not fixed): REF0 + imported change + Path B gives residual +1.0m; the demo stays on REF-DELAY.
+  - Regression test R15 was written first (142 passed, 1 failed, 143 total), then fixed.
+- `README.md` (new):
+  - what FXShield is and how to open it; structure tree; how the parts fit together;
+  - how to run the tests; 19-step demo table with exact values;
+  - implemented / simulated / proposed table; known limitations copied from build-log; pop-up fallback.
+- `docs/report-facts.md` (new): facts only.
+- Result: 143 passed, 0 failed, 143 total. Held-out (official set) 13/19 = 68.4%.
+
+**What I changed:** ____

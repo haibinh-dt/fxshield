@@ -98,7 +98,7 @@
       'hoan doi la gi', 'ty gia tham chieu nghia la gi', 'xac nhan giao dich la gi'],
     simulated: ['what is simulated in this demo', 'is this data real', 'are the banks real', 'what is fake in this prototype',
       'is sim-bank-a a real bank', 'does fxshield execute trades or payments', 'is this real trading',
-      'ngan hang co that khong', 'phan nao la mo phong'], // 'du lieu nay co that khong' removed: it is a held-out set 2 question
+      'ngan hang co that khong', 'phan nao la mo phong'], // 'du lieu nay co that khong' removed: it is a held-out question
     concept: ['explain this screen', 'what does this screen show', 'how does this screen work', 'explain this idea in simple words',
       'what does this part of fxshield do', 'giai thich man hinh nay', 'man hinh nay dung de lam gi', 'khai niem nay la gi']
   };

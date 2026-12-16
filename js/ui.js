@@ -66,7 +66,7 @@
       });
       log = E.auditAppend(log, { timestamp: nowStamp(), actor: 'system', role: 'System', action: 'DATASET_LOADED',
         details: { dataset: id, asOfDay: data.asOf.day } });
-      state.ds[id] = { data: data, choice: null, choiceAt: null, escalations: {}, policyCases: [], calc: clone(DEFAULT_CALC), audit: log };
+      state.ds[id] = { data: data, choice: null, choiceAt: null, choiceDay: null, escalations: {}, policyCases: [], calc: clone(DEFAULT_CALC), audit: log };
       save();
     }
     return state.ds[id];
@@ -99,7 +99,9 @@
   function day(v) { return v == null ? '–' : 'Day ' + v; }
   function stamp(s) { return s ? esc(String(s).replace('T', ' ')) : '–'; }
   // User decisions: synthetic day + date first, real local time second ("Day 45 · 15 Aug 2026 · 08:31 local").
-  function when(localIso) { return localIso ? esc(D.decisionStamp(slice().data.asOf.day, localIso)) : '–'; }
+  // day = the as-of day stored when the decision was made; older saved state has none, so fall back to today's as-of day
+  function when(localIso, day) { return localIso ? esc(D.decisionStamp(day != null ? day : slice().data.asOf.day, localIso)) : '–'; }
+  function asOfDay() { return slice().data.asOf.day; }
   function statusBadge(st) { return badge(String(st).replace(/_/g, ' '), st); }
   function isOpen(e) { return e.status !== 'RESOLVED'; } // AWAITING_BANK_CONFIRMATION still counts as open
   function calcKey(c) {
@@ -235,7 +237,7 @@
             return '<div class="ex-msg">' + badge('CONFIRMED', 'ok') + ' Swap confirmation <b>' + esc(c.id) + '</b> (' + esc(c.bank) + ', dealer ref ' + esc(c.dealerRef) + '): buy ' +
               usd(c.usd) + ' ' + day(c.nearDay) + ' @ ' + rate(c.nearRate) + ', sell ' + day(c.farDay) + ' @ ' + rate(c.farRate) + ' – validated and recorded.</div>';
           }).join('') +
-          '<div class="ex-meta">Chosen by CFO: ' + when(s.choiceAt) + ' · settlement uses this path (' + vndM(a.kpis.outcomeVnd) + ')</div></div>');
+          '<div class="ex-meta">Chosen by CFO: ' + when(s.choiceAt, s.choiceDay) + ' · settlement uses this path (' + vndM(a.kpis.outcomeVnd) + ')</div></div>');
       }
     }
     // Policy cases sent by the accountant
@@ -246,7 +248,7 @@
         '<span class="ex-title">Policy cover ' + badge(r.status) + ' – ' + esc(pc.id) + '</span></div>' +
         '<div class="ex-msg">' + esc(r.explanation) + '</div>' +
         '<div class="ex-meta">Required ' + usd(r.requiredCoverUsd) + ' · existing ' + usd(r.existingCoverUsd) + ' · deliverable ' +
-          usd(r.deliverableUsd) + ' · sent ' + when(pc.sentAt) + (pc.decidedAt ? ' · decided ' + when(pc.decidedAt) : '') + '</div>' +
+          usd(r.deliverableUsd) + ' · sent ' + when(pc.sentAt, pc.sentDay) + (pc.decidedAt ? ' · decided ' + when(pc.decidedAt, pc.decidedDay) : '') + '</div>' +
         (isCfo && pending ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-action="policy-decision" data-id="' + esc(pc.id) + '" data-decision="ACKNOWLEDGED">Acknowledge residual risk at cap</button>' +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="policy-decision" data-id="' + esc(pc.id) + '" data-decision="RETURNED">Return to accountant</button></div>' : '') +
         '</div>');
@@ -258,7 +260,7 @@
       var pending = !esc_.ackAt;
       items.push('<div class="approval' + (pending ? ' pending' : '') + '"><div class="ex-head">' + badge(ex.severity) +
         '<span class="ex-title">' + esc(ex.type) + '</span>' + statusBadge(ex.status) + (pending ? badge('PENDING') : badge('ACKNOWLEDGED', 'ok')) + '</div>' +
-        '<div class="ex-msg">' + esc(ex.message) + '</div><div class="ex-meta">Sent by Treasury accountant: ' + when(esc_.at) + (esc_.ackAt ? ' · acknowledged ' + when(esc_.ackAt) : '') + '</div>' +
+        '<div class="ex-msg">' + esc(ex.message) + '</div><div class="ex-meta">Sent by Treasury accountant: ' + when(esc_.at, esc_.day) + (esc_.ackAt ? ' · acknowledged ' + when(esc_.ackAt, esc_.ackDay) : '') + '</div>' +
         (isCfo && pending ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-action="ack-exception" data-id="' + esc(id) + '">Acknowledge</button></div>' : '') +
         '</div>');
     });
@@ -276,7 +278,7 @@
       var x = a.exposure.byObligation.filter(function (b) { return b.id === o.id; })[0];
       return '<tr><td><b>' + esc(o.id) + '</b><div class="muted small">' + esc(o.counterparty) + ' · ' + esc(o.erpRef) + '</div></td>' +
         '<td>' + esc(o.direction) + '</td>' +
-        '<td>' + o.schedule.map(function (sc) { return day(sc.day) + ': ' + usd(sc.usd) + ' <span class="muted small">(' + esc(sc.receivingBank || '') + ')</span>'; }).join('<br>') + '</td>' +
+        '<td>' + o.schedule.map(function (sc) { return day(sc.day) + ': ' + usd(sc.usd) + (sc.receivingBank ? ' <span class="muted small">(' + esc(sc.receivingBank) + ')</span>' : ''); }).join('<br>') + '</td>' +
         '<td class="r">' + usd(x.usd) + '</td><td class="r">' + rate(x.budgetRate) + '</td><td class="r">' + vndM(x.budgetVnd) + '</td>' +
         '<td class="r">' + usd(x.hedgedUsd) + '</td><td class="r">' + fmt.num(x.coverPct, 1) + '%</td><td class="r">' + usd(x.residualUsd) + '</td></tr>' +
         (o.changeHistory || []).map(function (c) {
@@ -325,7 +327,7 @@
       '<div class="form-grid">' +
         '<label class="field">Stress horizon<select data-calc="horizon">' + opt('1m', '1 month', c.horizon) + opt('3m', '3 months', c.horizon) + opt('6m', '6 months', c.horizon) + '</select></label>' +
         '<label class="field">Stress band<select data-calc="level">' + bandOpts + '</select></label>' +
-        '<label class="field">Override stressed rate (optional)<input data-calc="stressedOverride" inputmode="decimal" placeholder="e.g. 24,700" value="' + esc(c.stressedOverride) + '"></label>' +
+        '<label class="field">Override stressed rate (optional)<input data-calc="stressedOverride" inputmode="decimal" placeholder="VND per USD, optional" value="' + esc(c.stressedOverride) + '"></label>' +
         '<label class="field">Loss limit (VND m)<input data-calc="lossLimitM" inputmode="decimal" value="' + esc(c.lossLimitM) + '"></label>' +
         '<label class="field">Forward rate<input data-calc="forwardRate" inputmode="decimal" value="' + esc(c.forwardRate) + '"></label>' +
         '<label class="field">Override deliverable USD (optional)<input data-calc="deliverableOverride" inputmode="decimal" placeholder="receipts by maturity" value="' + esc(c.deliverableOverride) + '"></label>' +
@@ -362,8 +364,8 @@
       return state.role === 'ACCOUNTANT' ? '<div class="btn-row"><button type="button" class="btn" data-action="send-policy">Send to CFO</button></div>' : '';
     }
     return '<div class="btn-row">' + (state.role === 'ACCOUNTANT' ? '<button type="button" class="btn" data-action="send-policy" disabled>Send to CFO</button>' : '') +
-      '<span class="sent-label">' + esc(D.sentLabel(s.data.asOf.day, pc.sentAt)) + ' · ' + esc(pc.id) + ' ' + statusBadge(pc.status) +
-      (pc.decidedAt ? ' <span class="muted small">CFO decision: ' + when(pc.decidedAt) + '</span>' : '') + '</span></div>';
+      '<span class="sent-label">' + esc(D.sentLabel(pc.sentDay != null ? pc.sentDay : s.data.asOf.day, pc.sentAt)) + ' · ' + esc(pc.id) + ' ' + statusBadge(pc.status) +
+      (pc.decidedAt ? ' <span class="muted small">CFO decision: ' + when(pc.decidedAt, pc.decidedDay) + '</span>' : '') + '</span></div>';
   }
   function optionsCard(a) {
     var o = a.options, s = slice();
@@ -435,7 +437,7 @@
       ? '<div class="card"><div class="ex-head">' + badge('Projected (pending confirmation)', 'warn') + '<span>Projected ' + vndM(a.kpis.outcomeVnd) +
         ' – Path B, pending bank confirmation. Swap requested from the bank; numbers become final when the swap confirmation is imported.</span></div></div>' : '';
     return head + '<p class="lede">' + esc(PATH_LABEL[a.path]) + (a.kpis.swapConfirmationMissing ? ' · Bank-recorded – swap confirmation missing' : (a.kpis.pendingBankConfirmation ? ' · Projected (pending confirmation)' : '')) +
-      (slice().choiceAt && !slice().data.settledPath ? ' · chosen by CFO: ' + when(slice().choiceAt) : '') + '</p>' + pendingNote +
+      (slice().choiceAt && !slice().data.settledPath ? ' · chosen by CFO: ' + when(slice().choiceAt, slice().choiceDay) : '') + '</p>' + pendingNote +
       '<div class="card"><div class="card-head"><h2>Matching</h2><div>' + source + '</div></div>' +
         '<div class="table-wrap"><table><tr><th>Leg / charge</th><th>Type</th><th>Bank</th><th>Day</th><th class="r">USD</th><th class="r">Rate</th>' +
         '<th class="r">Expected VND</th><th class="r">Posted VND</th><th class="r">Diff (m)</th><th>Status</th><th>Bank description</th></tr>' + rows + '</table></div>' +
@@ -548,7 +550,7 @@
       stage.parsed = p; stage.signature = sig; stage.suggestion = sg; stage.manual = {};
       stage.fields = sg.columns.map(function (c) { return c.field; });
       stage.approved = !!(saved && sg.columns.length && sg.columns[0].source === 'saved');
-      stage.savedAt = saved ? saved.at : null;
+      stage.savedAt = saved ? saved.at : null; stage.savedDay = saved ? saved.day : null;
       if (stage.approved) runImportValidation();
     } else if (kind === 'forward') {
       // A single confirmation downloaded from the SIM-BANK platform takes the same route as one sent back by the platform.
@@ -637,7 +639,7 @@
     html += '<div class="card"><div class="card-head"><h2>Approved mappings remembered</h2>' +
       (maps.length ? '<button type="button" class="btn btn-ghost btn-sm" data-action="forget-mappings">Forget saved mappings</button>' : '') + '</div>' +
       (maps.length ? maps.map(function (k) {
-        return '<div class="small"><span class="mono">' + esc(k) + '</span> – approved ' + when(savedMappings()[k].at) + '</div>';
+        return '<div class="small"><span class="mono">' + esc(k) + '</span> – approved ' + when(savedMappings()[k].at, savedMappings()[k].day) + '</div>';
       }).join('') : '<p class="muted small">None yet. Approving a mapping stores it in this browser; the same headers are mapped automatically next time.</p>') + '</div>';
     return html;
   }
@@ -683,7 +685,7 @@
       '<div class="table-wrap"><table><tr><th>File header</th><th>Sample values</th><th>Maps to FXShield field</th><th>Confidence</th></tr>' + rows + '</table></div>' +
       (missing.length ? '<div class="note">Required fields not mapped: ' + esc(missing.map(fieldLabel).join(', ')) + '</div>' : '') +
       (dupFields.length ? '<div class="note">Mapped more than once: ' + esc(dupFields.map(fieldLabel).join(', ')) + '</div>' : '') +
-      (stage.approved ? (stage.savedAt ? '<div class="note">Using your saved mapping approved ' + when(stage.savedAt) + '. Change a field to re-approve.</div>' : '')
+      (stage.approved ? (stage.savedAt ? '<div class="note">Using your saved mapping approved ' + when(stage.savedAt, stage.savedDay) + '. Change a field to re-approve.</div>' : '')
         : '<div class="btn-row"><button type="button" class="btn" data-action="approve-mapping"' + (canApprove ? '' : ' disabled') + '>Approve mapping</button></div>');
   }
   function fieldLabel(f) { var sf = IM.schemaField(IM.SCHEMAS.erp, f); return sf ? sf.label : f; }
@@ -918,7 +920,7 @@
       nearDay: c.nearDay, farDay: c.farDay, rates: [c.nearRate, c.farRate],
       signatory: c.authorisedSignatory, warnings: r.validation.warnings.map(function (w) { return w.code; }) });
     if (r.choice && r.choice !== s.choice) {
-      s.choice = r.choice; s.choiceAt = nowStamp();
+      s.choice = r.choice; s.choiceAt = nowStamp(); s.choiceDay = s.data.asOf.day;
       audit('MATURITY_PATH_SET_BY_CONFIRMATION', { path: r.choice, id: c.id });
     }
     if (r.relink) audit('MISMATCH_CLEARED', { id: c.id, obligationId: c.obligationId, relink: r.relink });
@@ -1054,7 +1056,7 @@
       case 'approve-mapping':
         if (!stage || stage.kind !== 'erp') return;
         if (IM.missingRequired('erp', stage.fields).length) return;
-        savedMappings()[stage.signature] = { fields: IM.mappingToSaved(stage.parsed.headers, stage.fields), at: nowStamp() };
+        savedMappings()[stage.signature] = { fields: IM.mappingToSaved(stage.parsed.headers, stage.fields), at: nowStamp(), day: asOfDay() };
         audit('MAPPING_APPROVED', { file: stage.fileName, signature: stage.signature, mapping: stage.suggestion.columns.map(function (c, i) {
           return { header: c.header, field: stage.fields[i], confidence: stage.manual[i] ? 'manual' : c.confidence };
         }) });
@@ -1071,7 +1073,7 @@
         if (state.role !== 'CFO') return;
         a = view();
         var p = el.getAttribute('data-path'), opt = a.options.paths.filter(function (x) { return x.id === p; })[0];
-        s.choice = p; s.choiceAt = nowStamp();
+        s.choice = p; s.choiceAt = nowStamp(); s.choiceDay = s.data.asOf.day;
         audit('MATURITY_PATH_CHOSEN', { path: p, label: PATH_LABEL[p], mismatchUsd: a.options.mismatchUsd, day: a.options.day,
           newReceiptDay: a.options.newReceiptDay, baseVnd: opt ? opt.baseVnd : null });
         if (p === 'B') openPortal('cfo-path-b'); // the swap is requested on the bank's own platform
@@ -1136,21 +1138,21 @@
         a = view();
         var id = el.getAttribute('data-id'), ex = a.exceptions.filter(function (e) { return e.id === id; })[0];
         if (!ex) return;
-        s.escalations[id] = { at: nowStamp() };
+        s.escalations[id] = { at: nowStamp(), day: s.data.asOf.day };
         audit('EXCEPTION_SENT_TO_CFO', { id: id, type: ex.type, severity: ex.severity, usd: ex.usd, vnd: ex.vnd, day: ex.day });
         break;
       case 'ack-exception':
         if (state.role !== 'CFO') return;
         var eid = el.getAttribute('data-id');
         if (!s.escalations[eid]) return;
-        s.escalations[eid].ackAt = nowStamp();
+        s.escalations[eid].ackAt = nowStamp(); s.escalations[eid].ackDay = s.data.asOf.day;
         audit('EXCEPTION_ACKNOWLEDGED', { id: eid });
         break;
       case 'send-policy':
         if (state.role !== 'ACCOUNTANT' || sentCase(s)) return; // already sent with these inputs
         var r = E.policyCover(E.policyInputs(s.data, calcOpts(s.calc)));
         var pcId = 'PC-' + (s.policyCases.length + 1);
-        s.policyCases.push({ id: pcId, calc: clone(s.calc), status: 'PENDING', sentAt: nowStamp() });
+        s.policyCases.push({ id: pcId, calc: clone(s.calc), status: 'PENDING', sentAt: nowStamp(), sentDay: s.data.asOf.day });
         audit('POLICY_CASE_SENT_TO_CFO', { id: pcId, status: r.status, reason: r.reason || null, requiredUsd: r.requiredCoverUsd,
           deliverableUsd: r.deliverableUsd, lossLimitVnd: r.lossLimitVnd, stressedRate: r.stressedRate });
         break;
@@ -1159,7 +1161,7 @@
         var pid = el.getAttribute('data-id'), dec = el.getAttribute('data-decision');
         var pc = s.policyCases.filter(function (x) { return x.id === pid; })[0];
         if (!pc || pc.status !== 'PENDING') return;
-        pc.status = dec; pc.decidedAt = nowStamp();
+        pc.status = dec; pc.decidedAt = nowStamp(); pc.decidedDay = s.data.asOf.day;
         audit('POLICY_CASE_' + dec, { id: pid });
         break;
       case 'verify-chain':
