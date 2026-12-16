@@ -1,0 +1,611 @@
+// FXShield finance engine. Pure functions only: no DOM, no network, no clock, no randomness.
+// Classic script (no modules): defines window.FXEngine. Works on file:// and in Node (vm/require).
+// Money is computed in integers (whole USD, whole VND); rounding happens only in fmt.* for display.
+// Decision support only: the engine compares numbers; it never executes, pays or recommends.
+(function (root) {
+  'use strict';
+
+  // ---------------------------------------------------------------- constants
+  var ENTITY = 'SYN-GARMENT';
+  var BANKS = ['SIM-BANK-A', 'SIM-BANK-B'];
+  var RATE_TYPES = ['REFERENCE', 'LISTED', 'INDICATIVE_FORWARD', 'EXECUTABLE_QUOTE', 'CONTRACT', 'BUDGET'];
+  var TENOR_MIN = 3, TENOR_MAX = 365, HEDGE_BUFFER_DAYS = 7;
+  // Max age (minutes) before a rate still in use is flagged STALE_RATE. CONTRACT/BUDGET never go stale.
+  var STALE_MINUTES = { EXECUTABLE_QUOTE: 15, INDICATIVE_FORWARD: 1440, LISTED: 1440, REFERENCE: 1440 };
+  var OWNER = {
+    MATURITY_MISMATCH: 'Treasury accountant', LIQUIDITY_SHORTFALL: 'CFO', OVER_HEDGE: 'CFO',
+    POSTING_DIFFERENCE: 'Treasury accountant', FEE_REVIEW: 'Treasury accountant', STALE_RATE: 'Treasury accountant'
+  };
+  var SEVERITY_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+  var GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
+
+  // ---------------------------------------------------------------- small helpers
+  function vnd(usd, rate) { return Math.round(usd * rate); }          // integer VND
+  function roundRate(r) { return Math.round(r * 10000) / 10000; }      // strip float noise from derived rates
+  function sum(list, f) { var t = 0; for (var i = 0; i < list.length; i++) t += f(list[i]); return t; }
+  function oblSign(o) { return o.direction === 'PAYABLE' ? -1 : 1; }  // + = USD comes in
+  function ceil1000(x) { return Math.ceil(x / 1000 - 1e-9) * 1000; }
+  function floor1000(x) { return Math.floor(x / 1000 + 1e-9) * 1000; }
+  function uniq(list) { var o = []; list.forEach(function (x) { if (x != null && o.indexOf(x) < 0) o.push(x); }); return o; }
+  function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
+  function minutesBetween(a, b) { return (Date.parse(b) - Date.parse(a)) / 60000; }
+
+  // Rate finder: looks up rate records by `use` and day. Scenario (future) rates are shifted by `shift`
+  // (fraction, e.g. -0.019) for stress tests; observed/fixed rates are never shifted.
+  function rateFinder(d, shift) {
+    shift = shift || 0;
+    function get(use, day) {
+      var r = (d.rates || []).filter(function (x) { return x.use === use && x.day === day; })[0];
+      if (!r) return null;
+      var value = (r.scenario && shift) ? roundRate(r.rate * (1 + shift)) : r.rate;
+      return { id: r.id, rate: value, bank: r.bank || null, type: r.type };
+    }
+    return { get: get, bench: function (day) { var r = get('benchmark', day); return r ? r.rate : null; } };
+  }
+
+  // ---------------------------------------------------------------- exposure
+  function buildExposure(d) {
+    var obls = d.obligations || [], fwds = d.forwards || [];
+    var rec = sum(obls, function (o) { return o.direction === 'PAYABLE' ? 0 : o.usd; });
+    var pay = sum(obls, function (o) { return o.direction === 'PAYABLE' ? o.usd : 0; });
+    var net = rec - pay;
+    var hedged = sum(fwds, function (f) { return f.side === 'SELL' ? f.usd : -f.usd; });
+    var byObligation = obls.map(function (o) {
+      var h = sum(fwds.filter(function (f) { return f.obligationId === o.id; }), function (f) { return f.usd; });
+      return { id: o.id, direction: o.direction, usd: o.usd, hedgedUsd: h, residualUsd: o.usd - h,
+        coverPct: o.usd ? h * 100 / o.usd : 0, budgetRate: o.budgetRate, budgetVnd: vnd(o.usd, o.budgetRate) };
+    });
+    return {
+      receivableUsd: rec, payableUsd: pay, netUsd: net, hedgedUsd: hedged,
+      coverPct: net !== 0 ? hedged * 100 / net : 0,
+      residualUsd: net - hedged,
+      budgetVnd: sum(obls, function (o) { return oblSign(o) * vnd(o.usd, o.budgetRate); }),
+      byObligation: byObligation
+    };
+  }
+
+  // ---------------------------------------------------------------- ladder
+  // Cumulative USD balance (all banks) per dated event. Same day: inflows before outflows.
+  function buildLadder(d) {
+    var opening = sum(d.usdBalances || [], function (b) { return b.usd; });
+    var ev = [];
+    (d.obligations || []).forEach(function (o) {
+      o.schedule.forEach(function (s) {
+        ev.push({ day: s.day, usd: oblSign(o) * s.usd, type: o.direction === 'PAYABLE' ? 'PAYMENT' : 'RECEIPT',
+          sourceId: s.id, obligationId: o.id, bank: s.receivingBank || s.payingBank || null });
+      });
+    });
+    (d.forwards || []).forEach(function (f) {
+      ev.push({ day: f.valueDay, usd: f.side === 'SELL' ? -f.usd : f.usd,
+        type: f.side === 'SELL' ? 'FWD_DELIVERY' : 'FWD_RECEIPT', sourceId: f.id, obligationId: f.obligationId || null, bank: f.bank });
+    });
+    ev.sort(function (a, b) {
+      if (a.day !== b.day) return a.day - b.day;
+      if ((a.usd >= 0) !== (b.usd >= 0)) return a.usd >= 0 ? -1 : 1;
+      return a.sourceId < b.sourceId ? -1 : 1;
+    });
+    var bal = opening, days = [], minBal = opening;
+    ev.forEach(function (e) {
+      bal += e.usd; e.balanceUsd = bal; if (bal < minBal) minBal = bal;
+      var last = days[days.length - 1];
+      if (!last || last.day !== e.day) { last = { day: e.day, inflowUsd: 0, outflowUsd: 0, balanceUsd: 0, sourceIds: [] }; days.push(last); }
+      if (e.usd >= 0) last.inflowUsd += e.usd; else last.outflowUsd += -e.usd;
+      last.balanceUsd = bal;
+      last.sourceIds = uniq(last.sourceIds.concat([e.obligationId, e.sourceId]));
+    });
+    days.forEach(function (x) { x.shortfall = x.balanceUsd < 0; });
+    return {
+      openingUsd: opening, events: ev, days: days, minBalanceUsd: minBal,
+      shortfalls: days.filter(function (x) { return x.shortfall; }).map(function (x) {
+        return { day: x.day, usd: -x.balanceUsd, sourceIds: x.sourceIds };
+      })
+    };
+  }
+
+  // ---------------------------------------------------------------- maturity rules
+  // Forward SELL deliveries that are due before the matching USD receipts arrive.
+  function computeMismatches(d) {
+    var out = [];
+    (d.obligations || []).forEach(function (o) {
+      if (o.direction === 'PAYABLE') return;
+      var fwds = (d.forwards || []).filter(function (f) { return f.obligationId === o.id && f.side === 'SELL'; })
+        .sort(function (a, b) { return a.valueDay - b.valueDay; });
+      var fwdCum = 0, prior = 0;
+      fwds.forEach(function (f) {
+        fwdCum += f.usd;
+        var rcvCum = sum(o.schedule.filter(function (s) { return s.day <= f.valueDay; }), function (s) { return s.usd; });
+        var gap = Math.max(0, fwdCum - rcvCum) - prior;
+        if (gap > 0) {
+          prior += gap;
+          out.push({ obligationId: o.id, forwardId: f.id, bank: f.bank, day: f.valueDay, usd: gap,
+            newReceiptDay: swapFarLegDay(o, f),
+            changeIds: (o.changeHistory || []).map(function (c) { return c.id; }) });
+        }
+      });
+    });
+    return out;
+  }
+  function newHedgeMaturityDay(schedule) {
+    return Math.max.apply(null, schedule.map(function (s) { return s.day; })) + HEDGE_BUFFER_DAYS;
+  }
+  function swapFarLegDay(obligation, forward) {
+    var later = obligation.schedule.filter(function (s) { return s.day > forward.valueDay; }).map(function (s) { return s.day; });
+    return later.length ? Math.min.apply(null, later) : null;
+  }
+  function tenorOk(days) { return typeof days === 'number' && days % 1 === 0 && days >= TENOR_MIN && days <= TENOR_MAX; }
+  function deliverableUsd(d, day) {
+    return sum(d.obligations || [], function (o) {
+      return o.direction === 'PAYABLE' ? 0 : sum(o.schedule.filter(function (s) { return s.day <= day; }), function (s) { return s.usd; });
+    });
+  }
+
+  // ---------------------------------------------------------------- settlement
+  function fail(code, message, extra) {
+    var r = { ok: false, error: code, message: message };
+    if (extra) for (var k in extra) r[k] = extra[k];
+    return r;
+  }
+
+  // pathId: 'A' = spot cover on the forward date (no action), 'B' = term-change swap via bank,
+  // 'NONE' = no mismatch handling. opts.shift = scenario move applied to scenario rates.
+  function settle(d, pathId, opts) {
+    opts = opts || {};
+    var R = rateFinder(d, opts.shift || 0);
+    var legs = [], usedIds = {};
+    function legId(base) { var id = base, n = 2; while (usedIds[id]) id = base + '-' + (n++); usedIds[id] = true; return id; }
+    function addLeg(id, kind, side, usd, rate, day, bank, rateId) {
+      var bm = R.bench(day);
+      if (bm == null) return fail('MISSING_BENCHMARK', 'No benchmark rate for Day ' + day + '.', { day: day });
+      var sign = side === 'SELL' ? 1 : -1;
+      legs.push({ id: legId(id), kind: kind, side: side, usd: usd, rate: rate, day: day, bank: bank, rateId: rateId || null,
+        vnd: sign * vnd(usd, rate), benchmarkRate: bm, effectVnd: sign * (vnd(usd, rate) - vnd(usd, bm)) });
+      return null;
+    }
+    var err, i;
+    var fwds = d.forwards || [];
+    for (i = 0; i < fwds.length; i++) {
+      err = addLeg(fwds[i].id, 'forward', fwds[i].side, fwds[i].usd, fwds[i].rate, fwds[i].valueDay, fwds[i].bank, fwds[i].rateId);
+      if (err) return err;
+    }
+    var mism = computeMismatches(d), pathApplied = false;
+    if (mism.length) {
+      if (pathId !== 'A' && pathId !== 'B') {
+        return fail('SHORTFALL_UNRESOLVED', 'A maturity mismatch of USD ' + groupNum(sum(mism, function (x) { return x.usd; }), 0) +
+          ' is open: choose Path A or Path B before settling.', { mismatches: mism });
+      }
+      for (i = 0; i < mism.length; i++) {
+        var x = mism[i];
+        if (pathId === 'A') {
+          var q = R.get('spot_buy', x.day);
+          if (!q) return fail('MISSING_RATE', 'No spot quote for Day ' + x.day + '.', { day: x.day });
+          err = addLeg('SPOT-D' + x.day, 'spot', 'BUY', x.usd, q.rate, x.day, q.bank, q.id);
+        } else {
+          if (x.newReceiptDay == null) return fail('NO_NEW_RECEIPT_DAY', 'No later receipt to set the swap far leg.', { day: x.day });
+          var near = R.get('swap_near', x.day), far = R.get('swap_far', x.newReceiptDay);
+          if (!near || !far) return fail('MISSING_RATE', 'No term-change swap quote for Day ' + x.day + '/' + x.newReceiptDay + '.');
+          err = addLeg('SWAP-NEAR-D' + x.day, 'swap', 'BUY', x.usd, near.rate, x.day, near.bank, near.id) ||
+                addLeg('SWAP-FAR-D' + x.newReceiptDay, 'swap', 'SELL', x.usd, far.rate, x.newReceiptDay, far.bank, far.id);
+        }
+        if (err) return err;
+      }
+      pathApplied = true;
+    }
+    // Net USD per day after receipts/payments and legs; surplus is converted to VND the same day.
+    var net = {};
+    function add(day, usd) { net[day] = (net[day] || 0) + usd; }
+    (d.obligations || []).forEach(function (o) { o.schedule.forEach(function (s) { add(s.day, oblSign(o) * s.usd); }); });
+    legs.forEach(function (l) { add(l.day, l.side === 'SELL' ? -l.usd : l.usd); });
+    var days = Object.keys(net).map(Number).sort(function (a, b) { return a - b; });
+    for (i = 0; i < days.length; i++) {
+      var day = days[i], n = net[day];
+      if (n < 0) return fail('SHORTFALL_UNRESOLVED', 'USD ' + groupNum(-n, 0) + ' short on Day ' + day + '.', { day: day });
+      if (n > 0) {
+        var c = R.get('conversion', day);
+        if (!c) return fail('MISSING_RATE', 'No conversion rate for Day ' + day + '.', { day: day });
+        err = addLeg('CONV-D' + day, 'conversion', 'SELL', n, c.rate, day, c.bank, c.id);
+        if (err) return err;
+      }
+    }
+    var charges = clone(d.charges || []);
+    var expectedVnd = sum(legs, function (l) { return l.vnd; }) - sum(charges, function (c) { return c.vnd; });
+
+    // Bank postings: use the bank's postings when the dataset has them, else simulate exact postings.
+    var postings = d.postings || [];
+    var useBank = postings.length > 0;
+    var items = legs.map(function (l) {
+      return { ref: l.id, kind: 'FX', legKind: l.kind, usd: l.usd, rate: l.rate, day: l.day, bank: l.bank, expectedVnd: l.vnd, label: null };
+    }).concat(charges.map(function (c) {
+      return { ref: c.id, kind: 'CHARGE', usd: 0, rate: null, day: c.day, bank: c.bank, expectedVnd: -c.vnd, label: c.description };
+    }));
+    var referenced = {};
+    var checks = items.map(function (it) {
+      var p = useBank ? postings.filter(function (x) { return x.ref === it.ref; })[0] : null;
+      if (p) referenced[p.id] = true;
+      var posted = useBank ? (p ? p.vnd : null) : it.expectedVnd;
+      var diff = posted == null ? null : posted - it.expectedVnd;
+      return { ref: it.ref, kind: it.kind, legKind: it.legKind || null, usd: it.usd, rate: it.rate, day: it.day, bank: it.bank,
+        expectedVnd: it.expectedVnd, postedVnd: posted, diffVnd: diff,
+        status: posted == null ? 'MISSING' : (diff === 0 ? 'MATCHED' : 'DIFFERENCE'),
+        postingId: p ? p.id : null, description: p ? p.description : it.label, simulated: !useBank };
+    });
+    var benchmarks = {};
+    days.forEach(function (dd) { var b = R.bench(dd); if (b != null) benchmarks[dd] = b; });
+    return {
+      ok: true, path: pathId, pathApplied: pathApplied, shift: opts.shift || 0,
+      legs: legs, charges: charges, benchmarks: benchmarks,
+      expectedVnd: expectedVnd,
+      bankRecordedVnd: sum(checks, function (c) { return c.postedVnd || 0; }),
+      postingsSource: useBank ? 'bank' : 'simulated',
+      postingChecks: checks,
+      unmatchedPostings: postings.filter(function (p) { return !referenced[p.id] && p.vnd !== 0; }).map(function (p) { return p.id; })
+    };
+  }
+
+  // ---------------------------------------------------------------- variance bridge
+  // budget + market + forward + swap + spread + fees = explained; residual = bank-recorded - explained.
+  function varianceBridge(d, s) {
+    if (!s || !s.ok) return fail('NO_SETTLEMENT', 'Settlement is not available: ' + (s ? s.error : 'none') + '.');
+    var budget = 0, market = 0;
+    for (var i = 0; i < (d.obligations || []).length; i++) {
+      var o = d.obligations[i], sg = oblSign(o);
+      budget += sg * vnd(o.usd, o.budgetRate);
+      for (var j = 0; j < o.schedule.length; j++) {
+        var sc = o.schedule[j], bm = s.benchmarks[sc.day];
+        if (bm == null) return fail('MISSING_BENCHMARK', 'No benchmark rate for Day ' + sc.day + '.', { day: sc.day });
+        market += sg * (vnd(sc.usd, bm) - vnd(sc.usd, o.budgetRate));
+      }
+    }
+    function eff(kinds) { return sum(s.legs.filter(function (l) { return kinds.indexOf(l.kind) >= 0; }), function (l) { return l.effectVnd; }); }
+    var comp = {
+      market: market,
+      forward: eff(['forward']),
+      swap: eff(['swap']),
+      spread: eff(['spot', 'conversion']),
+      fees: -sum(s.charges, function (c) { return c.vnd; })
+    };
+    var explained = budget + comp.market + comp.forward + comp.swap + comp.spread + comp.fees;
+    return {
+      ok: true, path: s.path, budgetVnd: budget, components: comp, explainedVnd: explained,
+      bankRecordedVnd: s.bankRecordedVnd, residualVnd: s.bankRecordedVnd - explained,
+      modelGapVnd: s.expectedVnd - explained // 0 when the model fully explains its own computed actual
+    };
+  }
+
+  // ---------------------------------------------------------------- exceptions
+  function detectExceptions(d, opts) {
+    opts = opts || {};
+    var out = [];
+    var R = rateFinder(d, 0);
+    var settlement = opts.settlement ||
+      ((d.postings && d.postings.length && d.settledPath) ? settle(d, d.settledPath) : null);
+    var resolvedBy = (settlement && settlement.ok && settlement.pathApplied) ? settlement.path : null;
+    function vndAt(usd, day, fallbackRate) {
+      var bm = R.bench(day);
+      return bm != null ? vnd(usd, bm) : (fallbackRate ? vnd(usd, fallbackRate) : null);
+    }
+    function push(type, severity, x) {
+      var e = { id: type + '-' + (x.sourceIds[0] || 'X') + '-D' + x.day, type: type, severity: severity,
+        usd: x.usd, vnd: x.vnd, day: x.day, sourceIds: x.sourceIds, owner: OWNER[type],
+        status: x.status || 'OPEN', message: x.message, action: x.action };
+      for (var k in x) if (!(k in e)) e[k] = x[k];
+      out.push(e);
+    }
+    var resolvedText = resolvedBy ? ' Settled via Path ' + resolvedBy + '.' : '';
+
+    computeMismatches(d).forEach(function (m) {
+      var f = (d.forwards || []).filter(function (x) { return x.id === m.forwardId; })[0];
+      push('MATURITY_MISMATCH', 'HIGH', {
+        usd: m.usd, vnd: vndAt(m.usd, m.day, f && f.rate), day: m.day,
+        sourceIds: uniq([m.obligationId, m.forwardId].concat(m.changeIds)),
+        status: resolvedBy ? 'RESOLVED' : 'OPEN', newReceiptDay: m.newReceiptDay,
+        message: m.forwardId + ' delivers USD ' + groupNum(m.usd, 0) + ' more on Day ' + m.day +
+          ' than ' + m.obligationId + ' is scheduled to receive by then.' + resolvedText,
+        action: 'Compare maturity options (Path A spot cover / Path B term-change swap to Day ' + m.newReceiptDay + ') and record the decision.'
+      });
+    });
+    buildLadder(d).shortfalls.forEach(function (s) {
+      push('LIQUIDITY_SHORTFALL', 'HIGH', {
+        usd: s.usd, vnd: vndAt(s.usd, s.day), day: s.day, sourceIds: s.sourceIds,
+        status: resolvedBy ? 'RESOLVED' : 'OPEN',
+        message: 'USD balance across banks falls to -' + groupNum(s.usd, 0) + ' on Day ' + s.day + '.' + resolvedText,
+        action: 'CFO to approve how the USD ' + groupNum(s.usd, 0) + ' is funded before Day ' + s.day + '.'
+      });
+    });
+    var x = buildExposure(d);
+    var over = x.netUsd >= 0 ? x.hedgedUsd - x.netUsd : x.netUsd - x.hedgedUsd;
+    if (over > 0 && (d.forwards || []).length) {
+      var lastDay = Math.max.apply(null, d.forwards.map(function (f) { return f.valueDay; }));
+      push('OVER_HEDGE', 'HIGH', {
+        usd: over, vnd: vndAt(over, lastDay, d.forwards[0].rate), day: lastDay,
+        sourceIds: d.forwards.map(function (f) { return f.id; }),
+        message: 'Forwards total USD ' + groupNum(Math.abs(x.hedgedUsd), 0) + ' against net exposure USD ' +
+          groupNum(Math.abs(x.netUsd), 0) + ' (cover ' + (x.coverPct.toFixed(1)) + '%).',
+        action: 'CFO to review the unallocated forward amount.'
+      });
+    }
+    if (settlement && settlement.ok) {
+      settlement.postingChecks.forEach(function (c) {
+        if (c.kind === 'FX' && c.status === 'DIFFERENCE') {
+          push('POSTING_DIFFERENCE', Math.abs(c.diffVnd) >= 1000000 ? 'HIGH' : 'MEDIUM', {
+            usd: c.usd, vnd: c.diffVnd, day: c.day, sourceIds: uniq([c.ref, c.postingId]),
+            expectedVnd: c.expectedVnd, postedVnd: c.postedVnd, bank: c.bank,
+            message: c.bank + ' posted ' + c.ref + ' at ' + fmt.vndM(c.postedVnd) + '; rate x amount (' +
+              groupNum(c.rate, 0) + ' x USD ' + groupNum(c.usd, 0) + ') = ' + fmt.vndM(c.expectedVnd) + '.',
+            action: 'Query the posting with ' + c.bank + ' and attach the bank advice.'
+          });
+        }
+        if (c.kind === 'CHARGE' && c.description && /fee/i.test(c.description) && /(\bfx\b|conversion|exchange)/i.test(c.description)) {
+          var charged = -(c.postedVnd != null ? c.postedVnd : c.expectedVnd);
+          push('FEE_REVIEW', 'MEDIUM', {
+            usd: null, vnd: charged, day: c.day, sourceIds: uniq([c.ref, c.postingId]), bank: c.bank,
+            message: c.bank + ' charged ' + fmt.vndM(charged) + ' labelled "' +
+              c.description + '". Circular 02/2021 Art. 8: no transaction fee on FX trades. Flagged for review; ' +
+              'FXShield does not rule on whether this charge is permitted.',
+            action: 'Treasury accountant to ask ' + c.bank + ' what the charge is for and record the answer.'
+          });
+        }
+      });
+    }
+    (d.rates || []).forEach(function (r) {
+      var limit = STALE_MINUTES[r.type];
+      if (!limit || r.scenario || !d.asOf || r.day < d.asOf.day) return;
+      var age = minutesBetween(r.timestamp, d.asOf.timestamp);
+      if (age > limit) {
+        push('STALE_RATE', r.type === 'EXECUTABLE_QUOTE' ? 'MEDIUM' : 'LOW', {
+          usd: null, vnd: null, day: r.day, sourceIds: [r.id], ageMinutes: age,
+          message: r.type + ' ' + r.id + ' is ' + Math.round(age) + ' minutes old (limit ' + limit + ').',
+          action: 'Refresh the rate before using it.'
+        });
+      }
+    });
+    out.sort(function (a, b) {
+      return (SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]) || (a.day - b.day);
+    });
+    return out;
+  }
+
+  // ---------------------------------------------------------------- policy calculator
+  // h = (unhedgedLoss - lossLimit) / (Q x (forward - stressedSpot)); USD rounded UP to 1,000;
+  // capped by deliverable USD (liquidity) -> INFEASIBLE, escalated to CFO.
+  function stressedRate(baseRate, pct, direction) {
+    var s = direction === 'PAYABLE' ? -1 : 1; // adverse: VND strengthens for a receivable, weakens for a payable
+    return roundRate(baseRate * (1 - s * pct / 100));
+  }
+  function policyCover(p) {
+    var Q = p.exposureUsd, s = p.direction === 'PAYABLE' ? -1 : 1;
+    var base = { exposureUsd: Q, stressedRate: p.stressedRate, lossLimitVnd: p.lossLimitVnd,
+      formula: 'h = (unhedged loss - loss limit) / (Q x (forward - stressed spot))' };
+    function res(extra) { var r = clone(base); for (var k in extra) r[k] = extra[k]; return r; }
+    if (!(Q > 0)) {
+      return res({ status: 'NO_EXPOSURE', hedgeRatio: 0, requiredUsd: 0, unhedgedLossVnd: 0,
+        explanation: 'There is no USD exposure, so no forward cover is needed.' });
+    }
+    var loss = s * (vnd(Q, p.budgetRate) - vnd(Q, p.stressedRate));
+    if (loss <= p.lossLimitVnd) {
+      return res({ status: 'WITHIN_LIMIT', hedgeRatio: 0, requiredUsd: 0, unhedgedLossVnd: loss,
+        explanation: 'The stressed loss without cover (' + fmt.vndM(loss) + ') is within the limit (' + fmt.vndM(p.lossLimitVnd) + '): cover needed 0%.' });
+    }
+    var benefit = roundRate(s * (p.forwardRate - p.stressedRate)); // VND saved per USD covered under stress
+    if (!(benefit > 0)) {
+      return res({ status: 'NO_BENEFIT', hedgeRatio: null, requiredUsd: null, unhedgedLossVnd: loss,
+        explanation: 'The forward rate (' + groupNum(p.forwardRate, 1) + ') is not better than the stressed spot (' +
+          groupNum(p.stressedRate, 1) + '), so forward cover does not reduce the stressed loss. The formula has no meaningful answer; review the inputs.' });
+    }
+    var rawUsd = (loss - p.lossLimitVnd) / benefit;
+    var required = ceil1000(rawUsd);
+    var ratio = rawUsd / Q;
+    var cap = Math.min(p.deliverableUsd == null ? Q : p.deliverableUsd, Q);
+    var r = res({ hedgeRatio: ratio, requiredUsd: required, unhedgedLossVnd: loss, benefitPerUsd: benefit,
+      deliverableUsd: p.deliverableUsd == null ? Q : p.deliverableUsd });
+    if (required > cap) {
+      var capUsd = floor1000(cap);
+      r.status = 'INFEASIBLE';
+      r.reason = required > Q ? 'EXCEEDS_EXPOSURE' : 'LIQUIDITY_CAP';
+      r.escalateTo = 'CFO';
+      r.capUsd = capUsd;
+      r.lossAtCapVnd = loss - Math.round(capUsd * benefit);
+      r.explanation = 'Required cover USD ' + groupNum(required, 0) + ' exceeds the USD ' + groupNum(cap, 0) +
+        (r.reason === 'LIQUIDITY_CAP' ? ' deliverable by maturity' : ' exposure') + '. At the cap the stressed loss is ' +
+        fmt.vndM(r.lossAtCapVnd) + ' against a limit of ' + fmt.vndM(p.lossLimitVnd) + '. Escalated to CFO.';
+    } else {
+      r.status = 'FEASIBLE';
+      r.explanation = 'Cover ' + fmt.pct(ratio) + ' (USD ' + groupNum(required, 0) + ', rounded up to 1,000) keeps the stressed loss within ' +
+        fmt.vndM(p.lossLimitVnd) + '.';
+    }
+    return r;
+  }
+
+  // ---------------------------------------------------------------- maturity options (numbers only)
+  function maturityOptions(d, bands) {
+    var mism = computeMismatches(d);
+    var total = sum(mism, function (x) { return x.usd; });
+    if (!total) return { mismatchUsd: 0, day: null, newReceiptDay: null, horizon: '1m', paths: [],
+      note: 'No maturity mismatch: there are no options to compare.' };
+    var defs = [['A', 'Spot cover on the forward value date (no action)'], ['B', 'Term-change swap via bank']];
+    var paths = defs.map(function (def) {
+      var base = settle(d, def[0]);
+      if (!base.ok) return { id: def[0], label: def[1], available: false, error: base.error, message: base.message };
+      var scenarios = ['typical', 'bad', 'severe'].map(function (band) {
+        var pct = bands['1m'][band];
+        var down = settle(d, def[0], { shift: -pct / 100 }), up = settle(d, def[0], { shift: pct / 100 });
+        return { band: band, pct: pct, downVnd: down.ok ? down.expectedVnd : null, upVnd: up.ok ? up.expectedVnd : null };
+      });
+      return { id: def[0], label: def[1], available: true, baseVnd: base.expectedVnd,
+        legs: base.legs.filter(function (l) { return l.kind !== 'forward'; }), scenarios: scenarios };
+    });
+    return {
+      mismatchUsd: total, day: mism[0].day, newReceiptDay: mism[0].newReceiptDay, horizon: '1m', paths: paths,
+      assumptions: 'Moves are applied to rates not yet fixed (spot, conversion, benchmark); forward and swap legs stay at their quoted rates.'
+    };
+  }
+
+  // ---------------------------------------------------------------- confirmation validation
+  var REQUIRED_FIELDS = ['id', 'entity', 'bank', 'side', 'usd', 'rate', 'tradeDay', 'valueDay', 'authorisedSignatory', 'obligationId'];
+  function validateConfirmation(c, d, opts) {
+    opts = opts || {};
+    var errors = [], warnings = [];
+    function err(field, code, message) { errors.push({ field: field, code: code, message: message }); }
+    REQUIRED_FIELDS.forEach(function (f) {
+      var v = c[f];
+      if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) err(f, 'MISSING_FIELD', f + ' is required.');
+    });
+    var entity = d.entity || ENTITY;
+    if (c.entity && c.entity !== entity) err('entity', 'ENTITY_MISMATCH', 'Entity ' + c.entity + ' is not ' + entity + '.');
+    if (c.bank && BANKS.indexOf(c.bank) < 0) err('bank', 'UNKNOWN_BANK', 'Bank ' + c.bank + ' is not a connected bank.');
+    if (c.side != null && c.side !== 'SELL' && c.side !== 'BUY') err('side', 'INVALID_SIDE', 'Side must be SELL or BUY.');
+    if (c.usd != null && !(typeof c.usd === 'number' && c.usd % 1 === 0 && c.usd > 0)) err('usd', 'INVALID_AMOUNT', 'USD amount must be a positive whole number.');
+    if (c.rate != null && !(typeof c.rate === 'number' && isFinite(c.rate) && c.rate > 0)) err('rate', 'INVALID_RATE', 'Rate must be a positive number.');
+    if (typeof c.tradeDay === 'number' && typeof c.valueDay === 'number') {
+      var tenor = c.valueDay - c.tradeDay;
+      if (!tenorOk(tenor)) err('valueDay', 'TENOR_OUT_OF_RANGE', 'Tenor ' + tenor + ' days is outside ' + TENOR_MIN + '-' + TENOR_MAX + ' days.');
+    }
+    var existing = (d.forwards || []).map(function (f) { return f.id; }).concat(opts.existingIds || []);
+    if (c.id && existing.indexOf(c.id) >= 0) err('id', 'DUPLICATE_ID', 'Confirmation ' + c.id + ' is already recorded.');
+    var o = (d.obligations || []).filter(function (x) { return x.id === c.obligationId; })[0];
+    if (c.obligationId && !o) err('obligationId', 'UNKNOWN_OBLIGATION', 'Obligation ' + c.obligationId + ' not found.');
+    var allocation = null;
+    if (o && typeof c.usd === 'number') {
+      var purpose = opts.purpose || 'hedge', cap;
+      if (purpose === 'term_change') {
+        cap = sum(computeMismatches(d).filter(function (m) { return m.obligationId === o.id; }), function (m) { return m.usd; });
+      } else {
+        cap = o.usd - sum((d.forwards || []).filter(function (f) { return f.obligationId === o.id && f.id !== c.id; }), function (f) { return f.usd; });
+      }
+      cap = Math.max(0, cap);
+      var alloc = Math.min(c.usd, cap);
+      allocation = { purpose: purpose, requestedUsd: c.usd, capUsd: cap, allocatedUsd: alloc, unallocatedUsd: c.usd - alloc };
+      if (c.usd > cap) {
+        warnings.push({ field: 'usd', code: 'ALLOCATION_CAPPED', message: 'Allocation capped at USD ' + groupNum(cap, 0) +
+          (purpose === 'term_change' ? ' (mismatched amount)' : ' (unhedged amount)') + '; USD ' + groupNum(c.usd - alloc, 0) + ' left unallocated.' });
+      }
+    }
+    return { valid: errors.length === 0, errors: errors, warnings: warnings, allocation: allocation };
+  }
+
+  // ---------------------------------------------------------------- audit hash chain (SHA-256, plain JS)
+  var K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  function utf8Bytes(str) {
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c >= 0xd800 && c < 0xdc00 && i + 1 < str.length) {
+        var c2 = str.charCodeAt(i + 1);
+        if (c2 >= 0xdc00 && c2 < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00); i++; }
+      }
+      if (c >= 0xd800 && c < 0xe000) c = 0xfffd; // lone surrogate
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return out;
+  }
+  function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+  function sha256(str) {
+    var b = utf8Bytes(String(str)), len = b.length;
+    b.push(0x80);
+    while (b.length % 64 !== 56) b.push(0);
+    var hi = Math.floor(len / 0x20000000), lo = (len * 8) >>> 0;
+    b.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255, (lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var W = new Array(64);
+    for (var off = 0; off < b.length; off += 64) {
+      var t;
+      for (t = 0; t < 16; t++) W[t] = (b[off + 4 * t] << 24) | (b[off + 4 * t + 1] << 16) | (b[off + 4 * t + 2] << 8) | b[off + 4 * t + 3];
+      for (t = 16; t < 64; t++) {
+        var s0 = rotr(W[t - 15], 7) ^ rotr(W[t - 15], 18) ^ (W[t - 15] >>> 3);
+        var s1 = rotr(W[t - 2], 17) ^ rotr(W[t - 2], 19) ^ (W[t - 2] >>> 10);
+        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) | 0;
+      }
+      var a = H[0], bb = H[1], c = H[2], dd = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (t = 0; t < 64; t++) {
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (h + S1 + ch + K[t] + W[t]) | 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & bb) ^ (a & c) ^ (bb & c);
+        var t2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (dd + t1) | 0; dd = c; c = bb; bb = a; a = (t1 + t2) | 0;
+      }
+      H[0] = (H[0] + a) | 0; H[1] = (H[1] + bb) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + dd) | 0;
+      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+    }
+    var hex = '';
+    for (var i = 0; i < 8; i++) hex += ('00000000' + (H[i] >>> 0).toString(16)).slice(-8);
+    return hex;
+  }
+  function canonicalJson(v) {
+    if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+    if (v && typeof v === 'object') {
+      return '{' + Object.keys(v).sort().filter(function (k) { return v[k] !== undefined; })
+        .map(function (k) { return JSON.stringify(k) + ':' + canonicalJson(v[k]); }).join(',') + '}';
+    }
+    return JSON.stringify(v === undefined ? null : v);
+  }
+  function hashRecord(rec) {
+    var r = {};
+    for (var k in rec) if (k !== 'hash') r[k] = rec[k];
+    return sha256(canonicalJson(r));
+  }
+  // Returns a NEW array; the caller supplies the timestamp (the engine has no clock).
+  function auditAppend(log, entry) {
+    var rec = {
+      seq: log.length, timestamp: entry.timestamp || null, actor: entry.actor || null, role: entry.role || null,
+      action: entry.action, details: clone(entry.details || {}),
+      prevHash: log.length ? log[log.length - 1].hash : GENESIS_HASH
+    };
+    rec.hash = hashRecord(rec);
+    return log.concat([rec]);
+  }
+  function auditVerify(log) {
+    for (var i = 0; i < log.length; i++) {
+      var r = log[i];
+      if (r.seq !== i) return { ok: false, checked: i, brokenAt: i, reason: 'SEQUENCE_GAP' };
+      if (r.prevHash !== (i ? log[i - 1].hash : GENESIS_HASH)) return { ok: false, checked: i, brokenAt: i, reason: 'CHAIN_BROKEN' };
+      if (hashRecord(r) !== r.hash) return { ok: false, checked: i, brokenAt: i, reason: 'HASH_MISMATCH' };
+    }
+    return { ok: true, checked: log.length, brokenAt: null, reason: null };
+  }
+
+  // ---------------------------------------------------------------- display formatting (rounding happens only here)
+  function groupNum(n, dp) {
+    var s = Math.abs(n).toFixed(dp);
+    var neg = n < 0 && /[1-9]/.test(s);
+    var parts = s.split('.');
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (neg ? '-' : '') + parts.join('.');
+  }
+  var fmt = {
+    num: groupNum,
+    vndM: function (v) { return 'VND ' + groupNum(v / 1e6, 1) + 'm'; },
+    usd: function (u) { return 'USD ' + groupNum(u, 0); },
+    signedM: function (v) { var s = groupNum(v / 1e6, 1); return (v > 0 && /[1-9]/.test(s)) ? '+' + s : s; },
+    pct: function (ratio) { return groupNum(ratio * 100, 1) + '%'; },
+    rate: function (r) { return groupNum(r, r % 1 ? 1 : 0); }
+  };
+
+  var FXEngine = {
+    ENTITY: ENTITY, BANKS: BANKS, RATE_TYPES: RATE_TYPES, TENOR_MIN: TENOR_MIN, TENOR_MAX: TENOR_MAX,
+    HEDGE_BUFFER_DAYS: HEDGE_BUFFER_DAYS, STALE_MINUTES: STALE_MINUTES, GENESIS_HASH: GENESIS_HASH,
+    vnd: vnd,
+    buildExposure: buildExposure, buildLadder: buildLadder, detectExceptions: detectExceptions,
+    computeMismatches: computeMismatches, newHedgeMaturityDay: newHedgeMaturityDay, swapFarLegDay: swapFarLegDay,
+    tenorOk: tenorOk, deliverableUsd: deliverableUsd,
+    stressedRate: stressedRate, policyCover: policyCover, maturityOptions: maturityOptions,
+    settle: settle, varianceBridge: varianceBridge, validateConfirmation: validateConfirmation,
+    sha256: sha256, canonicalJson: canonicalJson, auditAppend: auditAppend, auditVerify: auditVerify,
+    fmt: fmt
+  };
+
+  root.FXEngine = FXEngine;
+  if (typeof module !== 'undefined' && module.exports) module.exports = FXEngine;
+})(typeof globalThis !== 'undefined' ? globalThis : this);

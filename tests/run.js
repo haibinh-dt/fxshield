@@ -1,0 +1,416 @@
+// FXShield test runner. Plain Node, no dependencies: `node tests/run.js`
+// Loads the pure browser files (classic scripts) into a vm context, exactly as the browser would.
+'use strict';
+var fs = require('fs');
+var path = require('path');
+var vm = require('vm');
+var crypto = require('crypto'); // Node built-in, used only to cross-check our plain-JS SHA-256
+
+var ROOT = path.join(__dirname, '..');
+var ctx = vm.createContext({});
+var loadErrors = [];
+['js/data.js', 'js/engine.js'].forEach(function (f) {
+  var p = path.join(ROOT, f);
+  try {
+    vm.runInContext(fs.readFileSync(p, 'utf8'), ctx, { filename: p });
+  } catch (e) {
+    loadErrors.push(f + ': ' + e.message);
+  }
+});
+var E = ctx.FXEngine;
+var D = ctx.FXData;
+
+var passed = 0, failed = 0, failures = [];
+function test(id, name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log('  PASS ' + id + ' ' + name);
+  } catch (e) {
+    failed++;
+    failures.push(id + ' ' + name + ': ' + e.message);
+    console.log('  FAIL ' + id + ' ' + name + '\n       ' + e.message);
+  }
+}
+function eq(actual, expected, label) {
+  if (actual !== expected) {
+    throw new Error((label || 'value') + ': expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual));
+  }
+}
+function ok(cond, label) { if (!cond) throw new Error(label || 'condition false'); }
+function ds(name) { return D.datasets[name](); } // fresh copy each time
+function m(vndValue) { return Math.round(vndValue / 100000) / 10; } // VND -> millions, 1 dp (test display only)
+function find(list, type) { return list.filter(function (x) { return x.type === type; }); }
+function component(bridge, key) { return m(bridge.components[key]); }
+
+if (loadErrors.length) console.log('LOAD ERRORS:\n  ' + loadErrors.join('\n  '));
+
+console.log('FXShield tests');
+
+// ---------------------------------------------------------------- data
+console.log('Data');
+test('D01', 'datasets REF-DELAY, REF0, REF-POSTING exist; entity SYN-GARMENT; only SIM banks', function () {
+  ['REF-DELAY', 'REF0', 'REF-POSTING'].forEach(function (n) {
+    var d = ds(n);
+    eq(d.entity, 'SYN-GARMENT', n + ' entity');
+    var banks = JSON.stringify(d).match(/"(bank|receivingBank)":"[^"]*"/g) || [];
+    banks.forEach(function (b) { ok(/SIM-BANK-[AB]"/.test(b), n + ' unexpected bank ' + b); });
+    ok(banks.length > 0, n + ' has bank fields');
+  });
+});
+test('D02', 'rate records: all six types in REF-DELAY, every record typed and timestamped', function () {
+  var d = ds('REF-DELAY');
+  var types = {};
+  d.rates.forEach(function (r) {
+    ok(E.RATE_TYPES.indexOf(r.type) >= 0, 'bad type ' + r.type);
+    ok(!isNaN(Date.parse(r.timestamp)), 'bad timestamp ' + r.id);
+    types[r.type] = true;
+  });
+  eq(Object.keys(types).length, 6, 'distinct types');
+});
+test('D03', 'INV-001 change history: Day 60 USD 100,000 -> Day 60 50,000 + Day 75 50,000 (Day 45)', function () {
+  var o = ds('REF-DELAY').obligations[0];
+  eq(o.id, 'INV-001');
+  eq(o.changeHistory.length, 1, 'changes');
+  var c = o.changeHistory[0];
+  eq(c.day, 45, 'change day');
+  eq(JSON.stringify(c.before.map(function (s) { return [s.day, s.usd]; })), '[[60,100000]]', 'before');
+  eq(JSON.stringify(c.after.map(function (s) { return [s.day, s.usd]; })), '[[60,50000],[75,50000]]', 'after');
+  eq(JSON.stringify(o.schedule.map(function (s) { return [s.day, s.usd]; })), '[[60,50000],[75,50000]]', 'schedule');
+});
+test('D04', 'stress bands 1m/3m/6m typical/bad/severe', function () {
+  var b = D.stressBands;
+  eq(JSON.stringify([b['1m'].typical, b['1m'].bad, b['1m'].severe]), '[0.5,1.9,4.1]', '1m');
+  eq(JSON.stringify([b['3m'].typical, b['3m'].bad, b['3m'].severe]), '[0.9,3.7,6.5]', '3m');
+  eq(JSON.stringify([b['6m'].typical, b['6m'].bad, b['6m'].severe]), '[1.3,4.9,8.2]', '6m');
+});
+
+// ---------------------------------------------------------------- exposure
+console.log('Exposure');
+test('X01', 'REF-DELAY: USD 100,000, hedged 60,000, cover 60.0%, residual 40,000, budget VND 2,560.0m', function () {
+  var x = E.buildExposure(ds('REF-DELAY'));
+  eq(x.netUsd, 100000, 'net');
+  eq(x.hedgedUsd, 60000, 'hedged');
+  eq(x.coverPct, 60, 'cover %');
+  eq(x.residualUsd, 40000, 'residual');
+  eq(x.budgetVnd, 2560000000, 'budget VND');
+  eq(E.fmt.vndM(x.budgetVnd), 'VND 2,560.0m', 'formatted');
+});
+test('X02', 'edge: zero exposure -> net 0, cover 0, residual 0, no NaN', function () {
+  var d = ds('REF0'); d.obligations = []; d.forwards = [];
+  var x = E.buildExposure(d);
+  eq(x.netUsd, 0, 'net'); eq(x.hedgedUsd, 0, 'hedged'); eq(x.coverPct, 0, 'cover'); eq(x.residualUsd, 0, 'residual');
+  eq(x.budgetVnd, 0, 'budget');
+});
+
+// ---------------------------------------------------------------- ladder
+console.log('Ladder');
+test('L01', 'REF-DELAY: Day 60 balance -10,000 (shortfall), Day 75 +40,000', function () {
+  var l = E.buildLadder(ds('REF-DELAY'));
+  eq(l.openingUsd, 0, 'opening');
+  eq(l.days.length, 2, 'days');
+  eq(l.days[0].day, 60); eq(l.days[0].inflowUsd, 50000, 'd60 in'); eq(l.days[0].outflowUsd, 60000, 'd60 out');
+  eq(l.days[0].balanceUsd, -10000, 'd60 bal'); eq(l.days[0].shortfall, true, 'd60 shortfall');
+  eq(l.days[1].day, 75); eq(l.days[1].balanceUsd, 40000, 'd75 bal'); eq(l.days[1].shortfall, false);
+  eq(l.minBalanceUsd, -10000, 'min');
+  eq(l.events.length, 3, 'events');
+  eq(l.events[l.events.length - 1].balanceUsd, 40000, 'last event balance');
+});
+test('L02', 'REF0: Day 60 balance +40,000, no shortfall', function () {
+  var l = E.buildLadder(ds('REF0'));
+  eq(l.days.length, 1); eq(l.days[0].balanceUsd, 40000); eq(l.shortfalls.length, 0);
+});
+
+// ---------------------------------------------------------------- exceptions
+console.log('Exceptions');
+test('E01', 'REF-DELAY: MATURITY_MISMATCH USD 10,000 Day 60, sources INV-001 + FWD-001, owner, severity, VND', function () {
+  var ex = find(E.detectExceptions(ds('REF-DELAY')), 'MATURITY_MISMATCH');
+  eq(ex.length, 1, 'count');
+  var e = ex[0];
+  eq(e.usd, 10000, 'usd'); eq(e.day, 60, 'day'); eq(e.vnd, 253000000, 'vnd at Day-60 benchmark');
+  ok(e.sourceIds.indexOf('INV-001') >= 0 && e.sourceIds.indexOf('FWD-001') >= 0 && e.sourceIds.indexOf('CHG-001') >= 0, 'sources');
+  eq(e.severity, 'HIGH', 'severity'); ok(!!e.owner, 'owner'); eq(e.status, 'OPEN', 'status');
+});
+test('E02', 'REF-DELAY: LIQUIDITY_SHORTFALL USD 10,000 on Day 60', function () {
+  var ex = find(E.detectExceptions(ds('REF-DELAY')), 'LIQUIDITY_SHORTFALL');
+  eq(ex.length, 1, 'count'); eq(ex[0].usd, 10000); eq(ex[0].day, 60); eq(ex[0].severity, 'HIGH'); eq(ex[0].owner, 'CFO');
+});
+test('E03', 'REF-DELAY: exactly those two exceptions (no over-hedge, posting, fee or stale-rate)', function () {
+  var types = E.detectExceptions(ds('REF-DELAY')).map(function (e) { return e.type; }).sort();
+  eq(JSON.stringify(types), '["LIQUIDITY_SHORTFALL","MATURITY_MISMATCH"]');
+});
+test('E04', 'REF0: no exceptions', function () {
+  eq(E.detectExceptions(ds('REF0')).length, 0);
+});
+test('E05', 'edge: forward USD 120,000 on USD 100,000 invoice -> OVER_HEDGE USD 20,000', function () {
+  var d = ds('REF0'); d.forwards[0].usd = 120000;
+  var ex = find(E.detectExceptions(d), 'OVER_HEDGE');
+  eq(ex.length, 1); eq(ex[0].usd, 20000); eq(ex[0].owner, 'CFO');
+});
+test('E06', 'edge: executable quote 30 minutes old -> STALE_RATE; 10 minutes old -> none', function () {
+  var d = ds('REF-DELAY');
+  d.rates.push({ id: 'R-TEST-Q', type: 'EXECUTABLE_QUOTE', use: 'spot_buy', pair: 'USD/VND', rate: 25400, day: 45,
+    bank: 'SIM-BANK-A', timestamp: D.ts(45, '09:30'), source: 'test' });
+  var ex = find(E.detectExceptions(d), 'STALE_RATE');
+  eq(ex.length, 1, 'stale count'); eq(ex[0].sourceIds[0], 'R-TEST-Q');
+  d.rates[d.rates.length - 1].timestamp = D.ts(45, '09:50');
+  eq(find(E.detectExceptions(d), 'STALE_RATE').length, 0, 'fresh');
+});
+test('E07', 'REF-POSTING: POSTING_DIFFERENCE VND -0.5m on Day 75 conversion (posted 1,259.5m vs 1,260.0m)', function () {
+  var ex = find(E.detectExceptions(ds('REF-POSTING')), 'POSTING_DIFFERENCE');
+  eq(ex.length, 1, 'count');
+  eq(ex[0].vnd, -500000, 'diff'); eq(ex[0].day, 75); eq(ex[0].usd, 50000);
+  ok(ex[0].sourceIds.indexOf('CONV-D75') >= 0, 'source leg');
+  eq(ex[0].expectedVnd, 1260000000, 'rate x amount'); eq(ex[0].postedVnd, 1259500000, 'posted');
+});
+test('E08', 'REF-POSTING: "FX conversion fee" VND 1.0m -> FEE_REVIEW citing Circular 02/2021 Art. 8, no ruling', function () {
+  var ex = find(E.detectExceptions(ds('REF-POSTING')), 'FEE_REVIEW');
+  eq(ex.length, 1); eq(ex[0].vnd, 1000000); eq(ex[0].day, 75);
+  ok(/Circular 02\/2021/.test(ex[0].message) && /Art\. 8/.test(ex[0].message), 'cites circular');
+  ok(/review/i.test(ex[0].message), 'asks for review');
+  ok(!/illegal|unlawful|prohibited|violat/i.test(ex[0].message), 'does not rule');
+});
+test('E09', 'REF-POSTING: mismatch and shortfall shown as RESOLVED by Path A', function () {
+  var all = E.detectExceptions(ds('REF-POSTING'));
+  eq(find(all, 'MATURITY_MISMATCH')[0].status, 'RESOLVED');
+  eq(find(all, 'LIQUIDITY_SHORTFALL')[0].status, 'RESOLVED');
+});
+test('E10', 'REF-DELAY account-service charge does not trigger FEE_REVIEW', function () {
+  var s = E.settle(ds('REF-DELAY'), 'A');
+  eq(find(E.detectExceptions(ds('REF-DELAY'), { settlement: s }), 'FEE_REVIEW').length, 0);
+});
+
+// ---------------------------------------------------------------- policy calculator
+console.log('Policy cover');
+function pol(over) {
+  var p = { exposureUsd: 100000, direction: 'RECEIVABLE', budgetRate: 25600, forwardRate: 25700,
+    stressedRate: 24700, lossLimitVnd: 40000000, deliverableUsd: 50000 };
+  for (var k in over) p[k] = over[k];
+  return E.policyCover(p);
+}
+test('P01', 'stress 24,700, limit 40m -> 50.0%, USD 50,000, FEASIBLE', function () {
+  var r = pol({});
+  eq(r.unhedgedLossVnd, 90000000, 'unhedged loss');
+  eq(E.fmt.pct(r.hedgeRatio), '50.0%', 'ratio'); eq(r.requiredUsd, 50000, 'usd'); eq(r.status, 'FEASIBLE');
+});
+test('P02', 'limit 30m -> 60.0%, USD 60,000 > deliverable 50,000 -> INFEASIBLE, to CFO, loss at cap VND 40.0m', function () {
+  var r = pol({ lossLimitVnd: 30000000 });
+  eq(E.fmt.pct(r.hedgeRatio), '60.0%'); eq(r.requiredUsd, 60000); eq(r.status, 'INFEASIBLE');
+  eq(r.reason, 'LIQUIDITY_CAP'); eq(r.escalateTo, 'CFO'); eq(r.capUsd, 50000); eq(r.lossAtCapVnd, 40000000);
+});
+test('P03', 'historical 3m 95th pct 3.7% -> stressed 24,652.8 -> 52.3%, USD 53,000 (rounded up)', function () {
+  var s = E.stressedRate(25600, D.stressBands['3m'].bad, 'RECEIVABLE');
+  eq(s, 24652.8, 'stressed');
+  var r = pol({ stressedRate: s, deliverableUsd: 100000 });
+  eq(r.unhedgedLossVnd, 94720000, 'loss');
+  eq(E.fmt.pct(r.hedgeRatio), '52.3%'); eq(r.requiredUsd, 53000);
+});
+test('P04', 'deliverable USD by Day 60: REF-DELAY 50,000, REF0 100,000', function () {
+  eq(E.deliverableUsd(ds('REF-DELAY'), 60), 50000);
+  eq(E.deliverableUsd(ds('REF0'), 60), 100000);
+});
+test('P05', 'edge: limit above unhedged loss -> cover 0%, USD 0', function () {
+  var r = pol({ lossLimitVnd: 95000000 });
+  eq(r.status, 'WITHIN_LIMIT'); eq(r.hedgeRatio, 0); eq(r.requiredUsd, 0);
+});
+test('P06', 'edge: forward <= stressed spot -> NO_BENEFIT, explained, no divide by zero', function () {
+  [24700, 24600].forEach(function (f) {
+    var r = pol({ forwardRate: f });
+    eq(r.status, 'NO_BENEFIT', 'status @' + f); eq(r.hedgeRatio, null, 'ratio'); eq(r.requiredUsd, null, 'usd');
+    ok(typeof r.explanation === 'string' && r.explanation.length > 20, 'explanation');
+    ok(JSON.stringify(r).indexOf('Infinity') < 0 && JSON.stringify(r).indexOf('NaN') < 0, 'no Infinity/NaN');
+  });
+});
+test('P07', 'edge: zero exposure -> NO_EXPOSURE, 0', function () {
+  var r = pol({ exposureUsd: 0 });
+  eq(r.status, 'NO_EXPOSURE'); eq(r.hedgeRatio, 0); eq(r.requiredUsd, 0);
+});
+
+// ---------------------------------------------------------------- maturity rules
+console.log('Maturity rules');
+test('M01', 'new-hedge maturity: Day 67 before delay, Day 82 after', function () {
+  var o = ds('REF-DELAY').obligations[0];
+  eq(E.newHedgeMaturityDay(o.changeHistory[0].before), 67, 'before');
+  eq(E.newHedgeMaturityDay(o.schedule), 82, 'after');
+});
+test('M02', 'term-change swap far leg = new receipt day 75; tenor rule 3-365', function () {
+  var d = ds('REF-DELAY');
+  eq(E.swapFarLegDay(d.obligations[0], d.forwards[0]), 75);
+  eq(E.tenorOk(2), false); eq(E.tenorOk(3), true); eq(E.tenorOk(365), true); eq(E.tenorOk(366), false);
+});
+
+// ---------------------------------------------------------------- settlement + bridge
+console.log('Settlement and variance bridge');
+test('S01', 'Path A: spot buy USD 10,000 Day 60 at 25,300 = VND 253.0m; actual VND 2,548.0m', function () {
+  var s = E.settle(ds('REF-DELAY'), 'A');
+  eq(s.ok, true);
+  var spot = s.legs.filter(function (l) { return l.kind === 'spot'; });
+  eq(spot.length, 1); eq(spot[0].usd, 10000); eq(spot[0].day, 60); eq(spot[0].rate, 25300); eq(spot[0].vnd, -253000000);
+  var conv = s.legs.filter(function (l) { return l.kind === 'conversion'; });
+  eq(conv.length, 1); eq(conv[0].usd, 50000); eq(conv[0].day, 75); eq(conv[0].rate, 25200);
+  eq(s.expectedVnd, 2548000000, 'actual');
+  eq(s.bankRecordedVnd, 2548000000, 'bank recorded (simulated postings)');
+});
+test('S02', 'Path A bridge: market -32.5, forward +24.0, swap 0, spread -2.5, fees -1.0, residual 0.0', function () {
+  var b = E.varianceBridge(ds('REF-DELAY'), E.settle(ds('REF-DELAY'), 'A'));
+  eq(m(b.budgetVnd), 2560.0, 'budget');
+  eq(component(b, 'market'), -32.5, 'market'); eq(component(b, 'forward'), 24.0, 'forward');
+  eq(component(b, 'swap'), 0, 'swap'); eq(component(b, 'spread'), -2.5, 'spread'); eq(component(b, 'fees'), -1.0, 'fees');
+  eq(b.residualVnd, 0, 'residual'); eq(b.explainedVnd, 2548000000, 'explained');
+});
+test('S03', 'Path B: near buy 10,000 @25,300, far sell 10,000 Day 75 @25,340, convert 40,000 @25,200 -> VND 2,549.4m', function () {
+  var s = E.settle(ds('REF-DELAY'), 'B');
+  var near = s.legs.filter(function (l) { return l.id === 'SWAP-NEAR-D60'; })[0];
+  var far = s.legs.filter(function (l) { return l.id === 'SWAP-FAR-D75'; })[0];
+  eq(near.side, 'BUY'); eq(near.usd, 10000); eq(near.rate, 25300);
+  eq(far.side, 'SELL'); eq(far.usd, 10000); eq(far.rate, 25340); eq(far.day, 75);
+  var conv = s.legs.filter(function (l) { return l.kind === 'conversion'; });
+  eq(conv.length, 1); eq(conv[0].usd, 40000); eq(conv[0].rate, 25200);
+  eq(s.expectedVnd, 2549400000);
+});
+test('S04', 'Path B bridge: market -32.5, forward +24.0, swap +0.9, spread -2.0, fees -1.0, residual 0.0', function () {
+  var b = E.varianceBridge(ds('REF-DELAY'), E.settle(ds('REF-DELAY'), 'B'));
+  eq(component(b, 'market'), -32.5); eq(component(b, 'forward'), 24.0); eq(component(b, 'swap'), 0.9);
+  eq(component(b, 'spread'), -2.0); eq(component(b, 'fees'), -1.0); eq(b.residualVnd, 0);
+  eq(b.explainedVnd, 2549400000);
+});
+test('S05', 'REF0: 40,000 converted at 25,280 -> VND 2,552.2m; market -30.0, forward +24.0, spread -0.8, fees -1.0', function () {
+  var d = ds('REF0'); var s = E.settle(d, 'NONE'); var b = E.varianceBridge(d, s);
+  eq(s.expectedVnd, 2552200000, 'actual');
+  eq(component(b, 'market'), -30.0); eq(component(b, 'forward'), 24.0); eq(component(b, 'swap'), 0);
+  eq(component(b, 'spread'), -0.8); eq(component(b, 'fees'), -1.0); eq(b.residualVnd, 0);
+});
+test('S06', 'REF-POSTING: bank-recorded VND 2,547.5m, explained 2,548.0m, residual -0.5m', function () {
+  var d = ds('REF-POSTING'); var s = E.settle(d, d.settledPath); var b = E.varianceBridge(d, s);
+  eq(s.postingsSource, 'bank', 'uses bank postings');
+  eq(b.bankRecordedVnd, 2547500000, 'bank recorded'); eq(b.explainedVnd, 2548000000, 'explained');
+  eq(b.residualVnd, -500000, 'residual'); eq(component(b, 'market'), -32.5); eq(component(b, 'spread'), -2.5);
+});
+test('S07', 'bridge identity: budget + components = computed actual, for A, B, REF0', function () {
+  [['REF-DELAY', 'A'], ['REF-DELAY', 'B'], ['REF0', 'NONE']].forEach(function (c) {
+    var s = E.settle(ds(c[0]), c[1]); var b = E.varianceBridge(ds(c[0]), s);
+    eq(b.modelGapVnd, 0, c.join('/') + ' model gap');
+    eq(b.explainedVnd, s.expectedVnd, c.join('/'));
+  });
+});
+test('S08', 'settle with no path while a mismatch is open -> SHORTFALL_UNRESOLVED, no numbers invented', function () {
+  var s = E.settle(ds('REF-DELAY'), 'NONE');
+  eq(s.ok, false); eq(s.error, 'SHORTFALL_UNRESOLVED'); eq(s.expectedVnd, undefined);
+});
+test('S09', 'engine does not mutate its inputs', function () {
+  var d = ds('REF-DELAY'); var before = JSON.stringify(d);
+  E.buildExposure(d); E.buildLadder(d); E.detectExceptions(d); E.settle(d, 'A'); E.settle(d, 'B');
+  E.maturityOptions(d, D.stressBands);
+  eq(JSON.stringify(d), before);
+});
+
+// ---------------------------------------------------------------- maturity options
+console.log('Maturity options');
+test('O01', 'REF-DELAY: mismatch USD 10,000; Path A base 2,548.0m, Path B base 2,549.4m; no "recommended" field', function () {
+  var o = E.maturityOptions(ds('REF-DELAY'), D.stressBands);
+  eq(o.mismatchUsd, 10000); eq(o.day, 60); eq(o.newReceiptDay, 75);
+  eq(o.paths.length, 2); eq(o.paths[0].id, 'A'); eq(o.paths[1].id, 'B');
+  eq(o.paths[0].baseVnd, 2548000000); eq(o.paths[1].baseVnd, 2549400000);
+  ok(!/recommend/i.test(JSON.stringify(o)), 'no recommendation');
+});
+test('O02', '1m moves 0.5/1.9/4.1% both ways; bad down: A VND 2,528,867,000, B VND 2,530,248,000', function () {
+  // Hand calc (floating rates x 0.981, swap legs and forward fixed):
+  // A = 1,542,000,000 - 10,000 x 24,819.3 + 50,000 x 24,721.2 - 1,000,000 = 2,528,867,000
+  // B = 1,542,000,000 - 253,000,000 + 253,400,000 + 40,000 x 24,721.2 - 1,000,000 = 2,530,248,000
+  var o = E.maturityOptions(ds('REF-DELAY'), D.stressBands);
+  var a = o.paths[0].scenarios, b = o.paths[1].scenarios;
+  eq(JSON.stringify(a.map(function (s) { return [s.band, s.pct]; })), '[["typical",0.5],["bad",1.9],["severe",4.1]]');
+  eq(a[1].downVnd, 2528867000, 'A bad down'); eq(b[1].downVnd, 2530248000, 'B bad down');
+  ok(a[1].upVnd > o.paths[0].baseVnd && b[1].upVnd > o.paths[1].baseVnd, 'up moves raise VND for a USD-long exporter');
+});
+test('O03', 'REF0: no mismatch -> no options, numbers only', function () {
+  var o = E.maturityOptions(ds('REF0'), D.stressBands);
+  eq(o.mismatchUsd, 0); eq(o.paths.length, 0);
+});
+
+// ---------------------------------------------------------------- confirmation validation
+console.log('Confirmation validation');
+function conf(over) {
+  var c = { id: 'FWD-002', entity: 'SYN-GARMENT', bank: 'SIM-BANK-A', side: 'SELL', usd: 30000, rate: 25500,
+    tradeDay: 45, valueDay: 82, obligationId: 'INV-001', authorisedSignatory: 'SIM-BANK-A signatory 02 (synthetic)' };
+  for (var k in over) c[k] = over[k];
+  return c;
+}
+function codes(r) { return r.errors.map(function (e) { return e.code; }); }
+test('V01', 'valid confirmation passes; FWD-001 validates against a portfolio without it', function () {
+  var r = E.validateConfirmation(conf({}), ds('REF-DELAY'));
+  eq(r.valid, true, JSON.stringify(r.errors)); eq(r.allocation.allocatedUsd, 30000);
+  var d = ds('REF-DELAY'); var f1 = d.forwards[0]; d.forwards = [];
+  eq(E.validateConfirmation(f1, d).valid, true);
+});
+test('V02', 'missing authorisedSignatory -> MISSING_FIELD', function () {
+  var r = E.validateConfirmation(conf({ authorisedSignatory: '  ' }), ds('REF-DELAY'));
+  eq(r.valid, false); ok(r.errors.some(function (e) { return e.code === 'MISSING_FIELD' && e.field === 'authorisedSignatory'; }));
+});
+test('V03', 'edge: duplicate confirmation id FWD-001 -> DUPLICATE_ID', function () {
+  var r = E.validateConfirmation(conf({ id: 'FWD-001' }), ds('REF-DELAY'));
+  eq(r.valid, false); ok(codes(r).indexOf('DUPLICATE_ID') >= 0);
+});
+test('V04', 'edge: tenor 2 days -> TENOR_OUT_OF_RANGE; 3 and 365 accepted; 366 rejected', function () {
+  ok(codes(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 47 }), ds('REF-DELAY'))).indexOf('TENOR_OUT_OF_RANGE') >= 0, '2');
+  eq(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 48 }), ds('REF-DELAY')).valid, true, '3');
+  eq(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 410 }), ds('REF-DELAY')).valid, true, '365');
+  ok(codes(E.validateConfirmation(conf({ tradeDay: 45, valueDay: 411 }), ds('REF-DELAY'))).indexOf('TENOR_OUT_OF_RANGE') >= 0, '366');
+});
+test('V05', 'wrong entity -> ENTITY_MISMATCH; unknown bank -> UNKNOWN_BANK', function () {
+  var r = E.validateConfirmation(conf({ entity: 'OTHER-CO', bank: 'SOME-BANK' }), ds('REF-DELAY'));
+  ok(codes(r).indexOf('ENTITY_MISMATCH') >= 0); ok(codes(r).indexOf('UNKNOWN_BANK') >= 0);
+});
+test('V06', 'allocation capped: hedge cap = unhedged USD 40,000; term-change cap = mismatched USD 10,000', function () {
+  var r = E.validateConfirmation(conf({ usd: 50000 }), ds('REF-DELAY'));
+  eq(r.valid, true); eq(r.allocation.capUsd, 40000); eq(r.allocation.allocatedUsd, 40000); eq(r.allocation.unallocatedUsd, 10000);
+  ok(r.warnings.some(function (w) { return w.code === 'ALLOCATION_CAPPED'; }));
+  var t = E.validateConfirmation(conf({ usd: 25000, side: 'BUY', valueDay: 60 }), ds('REF-DELAY'), { purpose: 'term_change' });
+  eq(t.allocation.capUsd, 10000); eq(t.allocation.allocatedUsd, 10000);
+});
+
+// ---------------------------------------------------------------- audit hash chain
+console.log('Audit log');
+function nodeSha(s) { return crypto.createHash('sha256').update(s, 'utf8').digest('hex'); }
+test('A01', 'plain-JS SHA-256 matches known vectors and Node crypto (ASCII, empty, Vietnamese, emoji, long)', function () {
+  eq(E.sha256('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', 'abc');
+  eq(E.sha256(''), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'empty');
+  ['Tỷ giá USD/VND – Đồng', 'fee 💵', new Array(1001).join('x'), new Array(56).join('a'), new Array(65).join('b')]
+    .forEach(function (s) { eq(E.sha256(s), nodeSha(s), 'len ' + s.length); });
+});
+function sampleLog() {
+  var log = [];
+  log = E.auditAppend(log, { timestamp: D.ts(45, '09:10'), actor: 'acc-01', role: 'Treasury accountant', action: 'SCHEDULE_CHANGE', details: { id: 'CHG-001' } });
+  log = E.auditAppend(log, { timestamp: D.ts(45, '09:20'), actor: 'acc-01', role: 'Treasury accountant', action: 'EXCEPTION_RAISED', details: { type: 'MATURITY_MISMATCH', usd: 10000 } });
+  log = E.auditAppend(log, { timestamp: D.ts(45, '10:00'), actor: 'cfo-01', role: 'CFO', action: 'PATH_CHOSEN', details: { path: 'B' } });
+  return log;
+}
+test('A02', 'append 3 entries -> chain verifies, prevHash links, input not mutated', function () {
+  var log = sampleLog();
+  eq(log.length, 3); eq(log[0].prevHash, E.GENESIS_HASH); eq(log[1].prevHash, log[0].hash); eq(log[2].prevHash, log[1].hash);
+  eq(E.auditVerify(log).ok, true);
+  var copy = log.slice(); E.auditAppend(log, { action: 'X' }); eq(log.length, 3); eq(log[2], copy[2]);
+});
+test('A03', 'edge: tampered entry (amount edited) detected at index 1', function () {
+  var log = sampleLog(); log[1].details.usd = 1000;
+  var v = E.auditVerify(log); eq(v.ok, false); eq(v.brokenAt, 1); eq(v.reason, 'HASH_MISMATCH');
+});
+test('A04', 'edge: tamper + recomputed own hash still detected via next prevHash; deleted entry detected', function () {
+  var log = sampleLog(); log[1].details.usd = 1000;
+  var rec = {}; for (var k in log[1]) if (k !== 'hash') rec[k] = log[1][k];
+  log[1].hash = E.sha256(E.canonicalJson(rec));
+  var v = E.auditVerify(log); eq(v.ok, false); eq(v.brokenAt, 2); eq(v.reason, 'CHAIN_BROKEN');
+  var log2 = sampleLog(); log2.splice(1, 1);
+  eq(E.auditVerify(log2).ok, false);
+});
+
+// ---------------------------------------------------------------- formatting
+console.log('Formatting');
+test('F01', 'VND in millions 1 dp, USD with commas', function () {
+  eq(E.fmt.vndM(2548000000), 'VND 2,548.0m'); eq(E.fmt.vndM(-32500000), 'VND -32.5m');
+  eq(E.fmt.vndM(1259500000), 'VND 1,259.5m'); eq(E.fmt.usd(10000), 'USD 10,000'); eq(E.fmt.usd(-60000), 'USD -60,000');
+  eq(E.fmt.signedM(24000000), '+24.0'); eq(E.fmt.signedM(-500000), '-0.5'); eq(E.fmt.signedM(0), '0.0');
+});
+
+console.log('\n' + passed + ' passed, ' + failed + ' failed, ' + (passed + failed) + ' total');
+if (failed) process.exitCode = 1;
