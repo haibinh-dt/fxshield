@@ -30,14 +30,24 @@
   function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
   function minutesBetween(a, b) { return (Date.parse(b) - Date.parse(a)) / 60000; }
 
-  // Rate finder: looks up rate records by `use` and day. Scenario (future) rates are shifted by `shift`
-  // (fraction, e.g. -0.019) for stress tests; observed/fixed rates are never shifted.
+  // Rate finder: looks up rate records by `use` and day. Scenario (future, unfixed) rates are moved by `shift`
+  // (fraction, e.g. -0.019) for stress tests; observed/fixed rates (forward, swap) are never moved.
+  // The benchmark is moved by the shift; a bank rate keeps its fixed spread in points to the moved benchmark
+  // (e.g. conversion 50 points below), so the spread is not scaled.
   function rateFinder(d, shift) {
     shift = shift || 0;
+    function rec(use, day) {
+      return (d.rates || []).filter(function (x) { return x.use === use && x.day === day; })[0] || null;
+    }
     function get(use, day) {
-      var r = (d.rates || []).filter(function (x) { return x.use === use && x.day === day; })[0];
+      var r = rec(use, day);
       if (!r) return null;
-      var value = (r.scenario && shift) ? roundRate(r.rate * (1 + shift)) : r.rate;
+      var value = r.rate;
+      if (r.scenario && shift) {
+        var bm = use === 'benchmark' ? null : rec('benchmark', day);
+        value = bm ? roundRate(roundRate(bm.rate * (1 + shift)) + (r.rate - bm.rate))
+                   : roundRate(r.rate * (1 + shift));
+      }
       return { id: r.id, rate: value, bank: r.bank || null, type: r.type };
     }
     return { get: get, bench: function (day) { var r = get('benchmark', day); return r ? r.rate : null; } };
@@ -66,8 +76,10 @@
 
   // ---------------------------------------------------------------- ladder
   // Cumulative USD balance (all banks) per dated event. Same day: inflows before outflows.
-  function buildLadder(d) {
-    var opening = sum(d.usdBalances || [], function (b) { return b.usd; });
+  // opts.openingBalances = { USD, VND } (default 0), e.g. from Open Banking balances.
+  function buildLadder(d, opts) {
+    var ob = (opts && opts.openingBalances) || {};
+    var opening = ob.USD || 0, openingVnd = ob.VND || 0;
     var ev = [];
     (d.obligations || []).forEach(function (o) {
       o.schedule.forEach(function (s) {
@@ -95,7 +107,7 @@
     });
     days.forEach(function (x) { x.shortfall = x.balanceUsd < 0; });
     return {
-      openingUsd: opening, events: ev, days: days, minBalanceUsd: minBal,
+      openingUsd: opening, openingVnd: openingVnd, events: ev, days: days, minBalanceUsd: minBal,
       shortfalls: days.filter(function (x) { return x.shortfall; }).map(function (x) {
         return { day: x.day, usd: -x.balanceUsd, sourceIds: x.sourceIds };
       })
@@ -133,7 +145,9 @@
     return later.length ? Math.min.apply(null, later) : null;
   }
   function tenorOk(days) { return typeof days === 'number' && days % 1 === 0 && days >= TENOR_MIN && days <= TENOR_MAX; }
-  function deliverableUsd(d, day) {
+  // Deliverable USD = receipts scheduled on or before the hedge maturity day; `override` (user input) wins.
+  function deliverableUsd(d, day, override) {
+    if (override != null) return override;
     return sum(d.obligations || [], function (o) {
       return o.direction === 'PAYABLE' ? 0 : sum(o.schedule.filter(function (s) { return s.day <= day; }), function (s) { return s.usd; });
     });
@@ -272,6 +286,14 @@
   }
 
   // ---------------------------------------------------------------- exceptions
+  function makeException(type, severity, x) {
+    var e = { id: type + '-' + (x.sourceIds[0] || 'X') + '-D' + x.day, type: type, severity: severity,
+      usd: x.usd, vnd: x.vnd, day: x.day, sourceIds: x.sourceIds, owner: OWNER[type],
+      status: x.status || 'OPEN', message: x.message, action: x.action };
+    for (var k in x) if (!(k in e)) e[k] = x[k];
+    return e;
+  }
+  // opts.settlement = chosen settlement; opts.openingBalances = { USD, VND } passed to buildLadder.
   function detectExceptions(d, opts) {
     opts = opts || {};
     var out = [];
@@ -283,13 +305,7 @@
       var bm = R.bench(day);
       return bm != null ? vnd(usd, bm) : (fallbackRate ? vnd(usd, fallbackRate) : null);
     }
-    function push(type, severity, x) {
-      var e = { id: type + '-' + (x.sourceIds[0] || 'X') + '-D' + x.day, type: type, severity: severity,
-        usd: x.usd, vnd: x.vnd, day: x.day, sourceIds: x.sourceIds, owner: OWNER[type],
-        status: x.status || 'OPEN', message: x.message, action: x.action };
-      for (var k in x) if (!(k in e)) e[k] = x[k];
-      out.push(e);
-    }
+    function push(type, severity, x) { out.push(makeException(type, severity, x)); }
     var resolvedText = resolvedBy ? ' Settled via Path ' + resolvedBy + '.' : '';
 
     computeMismatches(d).forEach(function (m) {
@@ -303,7 +319,7 @@
         action: 'Compare maturity options (Path A spot cover / Path B term-change swap to Day ' + m.newReceiptDay + ') and record the decision.'
       });
     });
-    buildLadder(d).shortfalls.forEach(function (s) {
+    buildLadder(d, { openingBalances: opts.openingBalances }).shortfalls.forEach(function (s) {
       push('LIQUIDITY_SHORTFALL', 'HIGH', {
         usd: s.usd, vnd: vndAt(s.usd, s.day), day: s.day, sourceIds: s.sourceIds,
         status: resolvedBy ? 'RESOLVED' : 'OPEN',
@@ -371,11 +387,35 @@
     var s = direction === 'PAYABLE' ? -1 : 1; // adverse: VND strengthens for a receivable, weakens for a payable
     return roundRate(baseRate * (1 - s * pct / 100));
   }
+  // Builds policyCover inputs from a dataset. Stress is measured from the budget rate (planning baseline).
+  // opts: { stressPct | stressedRate, forwardRate, lossLimitVnd, maturityDay?, deliverableUsd? (override) }
+  function policyInputs(d, opts) {
+    var x = buildExposure(d);
+    var Q = Math.abs(x.netUsd), direction = x.netUsd < 0 ? 'PAYABLE' : 'RECEIVABLE';
+    var budgetRate = Q ? roundRate(Math.abs(x.budgetVnd) / Q) : null; // VND-weighted budget rate
+    var schedule = [];
+    (d.obligations || []).forEach(function (o) { schedule = schedule.concat(o.schedule); });
+    var maturityDay = opts.maturityDay != null ? opts.maturityDay : (schedule.length ? newHedgeMaturityDay(schedule) : null);
+    return {
+      exposureUsd: Q, direction: direction, budgetRate: budgetRate, forwardRate: opts.forwardRate,
+      stressedRate: opts.stressedRate != null ? opts.stressedRate : stressedRate(budgetRate, opts.stressPct, direction),
+      lossLimitVnd: opts.lossLimitVnd, maturityDay: maturityDay,
+      deliverableUsd: deliverableUsd(d, maturityDay, opts.deliverableUsd),
+      existingHedgeUsd: Math.abs(x.hedgedUsd)
+    };
+  }
   function policyCover(p) {
     var Q = p.exposureUsd, s = p.direction === 'PAYABLE' ? -1 : 1;
-    var base = { exposureUsd: Q, stressedRate: p.stressedRate, lossLimitVnd: p.lossLimitVnd,
+    var existing = p.existingHedgeUsd || 0;
+    var base = { exposureUsd: Q, stressedRate: p.stressedRate, lossLimitVnd: p.lossLimitVnd, maturityDay: p.maturityDay,
+      existingCoverUsd: existing,
       formula: 'h = (unhedged loss - loss limit) / (Q x (forward - stressed spot))' };
-    function res(extra) { var r = clone(base); for (var k in extra) r[k] = extra[k]; return r; }
+    function res(extra) {
+      var r = clone(base); for (var k in extra) r[k] = extra[k];
+      r.requiredCoverUsd = r.requiredUsd;
+      r.additionalCoverUsd = r.requiredUsd == null ? null : Math.max(0, r.requiredUsd - existing);
+      return r;
+    }
     if (!(Q > 0)) {
       return res({ status: 'NO_EXPOSURE', hedgeRatio: 0, requiredUsd: 0, unhedgedLossVnd: 0,
         explanation: 'There is no USD exposure, so no forward cover is needed.' });
@@ -411,6 +451,9 @@
       r.status = 'FEASIBLE';
       r.explanation = 'Cover ' + fmt.pct(ratio) + ' (USD ' + groupNum(required, 0) + ', rounded up to 1,000) keeps the stressed loss within ' +
         fmt.vndM(p.lossLimitVnd) + '.';
+    }
+    if (existing) {
+      r.explanation += ' Existing cover USD ' + groupNum(existing, 0) + '; additional cover USD ' + groupNum(r.additionalCoverUsd, 0) + '.';
     }
     return r;
   }
@@ -463,7 +506,7 @@
     if (c.id && existing.indexOf(c.id) >= 0) err('id', 'DUPLICATE_ID', 'Confirmation ' + c.id + ' is already recorded.');
     var o = (d.obligations || []).filter(function (x) { return x.id === c.obligationId; })[0];
     if (c.obligationId && !o) err('obligationId', 'UNKNOWN_OBLIGATION', 'Obligation ' + c.obligationId + ' not found.');
-    var allocation = null;
+    var allocation = null, exceptions = [];
     if (o && typeof c.usd === 'number') {
       var purpose = opts.purpose || 'hedge', cap;
       if (purpose === 'term_change') {
@@ -477,9 +520,18 @@
       if (c.usd > cap) {
         warnings.push({ field: 'usd', code: 'ALLOCATION_CAPPED', message: 'Allocation capped at USD ' + groupNum(cap, 0) +
           (purpose === 'term_change' ? ' (mismatched amount)' : ' (unhedged amount)') + '; USD ' + groupNum(c.usd - alloc, 0) + ' left unallocated.' });
+        var excess = c.usd - alloc;
+        exceptions.push(makeException('OVER_HEDGE', 'HIGH', {
+          usd: excess, vnd: typeof c.rate === 'number' ? vnd(excess, c.rate) : null, day: c.valueDay,
+          sourceIds: uniq([c.id, o.id]), bank: c.bank,
+          message: 'Confirmation ' + c.id + ' is USD ' + groupNum(c.usd, 0) + ' but only USD ' + groupNum(cap, 0) +
+            ' can be allocated to ' + o.id + (purpose === 'term_change' ? ' (mismatched amount)' : ' (unhedged amount)') +
+            '; USD ' + groupNum(excess, 0) + ' is unallocated.',
+          action: 'CFO to review the unallocated forward amount.'
+        }));
       }
     }
-    return { valid: errors.length === 0, errors: errors, warnings: warnings, allocation: allocation };
+    return { valid: errors.length === 0, errors: errors, warnings: warnings, allocation: allocation, exceptions: exceptions };
   }
 
   // ---------------------------------------------------------------- audit hash chain (SHA-256, plain JS)
@@ -600,7 +652,7 @@
     buildExposure: buildExposure, buildLadder: buildLadder, detectExceptions: detectExceptions,
     computeMismatches: computeMismatches, newHedgeMaturityDay: newHedgeMaturityDay, swapFarLegDay: swapFarLegDay,
     tenorOk: tenorOk, deliverableUsd: deliverableUsd,
-    stressedRate: stressedRate, policyCover: policyCover, maturityOptions: maturityOptions,
+    stressedRate: stressedRate, policyInputs: policyInputs, policyCover: policyCover, maturityOptions: maturityOptions,
     settle: settle, varianceBridge: varianceBridge, validateConfirmation: validateConfirmation,
     sha256: sha256, canonicalJson: canonicalJson, auditAppend: auditAppend, auditVerify: auditVerify,
     fmt: fmt

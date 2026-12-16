@@ -120,6 +120,16 @@ test('L02', 'REF0: Day 60 balance +40,000, no shortfall', function () {
   var l = E.buildLadder(ds('REF0'));
   eq(l.days.length, 1); eq(l.days[0].balanceUsd, 40000); eq(l.shortfalls.length, 0);
 });
+test('L03', 'opening balances {USD 10,000, VND 500m} -> REF-DELAY Day 60 balance 0, no shortfall; Day 75 50,000', function () {
+  var opening = { USD: 10000, VND: 500000000 };
+  var l = E.buildLadder(ds('REF-DELAY'), { openingBalances: opening });
+  eq(l.openingUsd, 10000, 'opening USD'); eq(l.openingVnd, 500000000, 'opening VND');
+  eq(l.days[0].balanceUsd, 0, 'd60'); eq(l.days[0].shortfall, false, 'd60 shortfall');
+  eq(l.days[1].balanceUsd, 50000, 'd75'); eq(l.shortfalls.length, 0);
+  eq(find(E.detectExceptions(ds('REF-DELAY'), { openingBalances: opening }), 'LIQUIDITY_SHORTFALL').length, 0, 'no exception');
+  var l0 = E.buildLadder(ds('REF-DELAY'));
+  eq(l0.openingUsd, 0, 'default USD 0'); eq(l0.openingVnd, 0, 'default VND 0');
+});
 
 // ---------------------------------------------------------------- exceptions
 console.log('Exceptions');
@@ -198,16 +208,34 @@ test('P02', 'limit 30m -> 60.0%, USD 60,000 > deliverable 50,000 -> INFEASIBLE, 
   eq(E.fmt.pct(r.hedgeRatio), '60.0%'); eq(r.requiredUsd, 60000); eq(r.status, 'INFEASIBLE');
   eq(r.reason, 'LIQUIDITY_CAP'); eq(r.escalateTo, 'CFO'); eq(r.capUsd, 50000); eq(r.lossAtCapVnd, 40000000);
 });
-test('P03', 'historical 3m 95th pct 3.7% -> stressed 24,652.8 -> 52.3%, USD 53,000 (rounded up)', function () {
-  var s = E.stressedRate(25600, D.stressBands['3m'].bad, 'RECEIVABLE');
-  eq(s, 24652.8, 'stressed');
-  var r = pol({ stressedRate: s, deliverableUsd: 100000 });
+test('P03', 'pre-delay view: 3.7% from budget 25,600 -> 24,652.8; maturity Day 67, deliverable 100,000 -> 52.3%, USD 53,000, FEASIBLE', function () {
+  eq(E.stressedRate(25600, D.stressBands['3m'].bad, 'RECEIVABLE'), 24652.8, 'stressed');
+  var inp = E.policyInputs(ds('REF0'), { stressPct: D.stressBands['3m'].bad, forwardRate: 25700, lossLimitVnd: 40000000 });
+  eq(inp.budgetRate, 25600, 'stress measured from budget rate'); eq(inp.stressedRate, 24652.8, 'stressed');
+  eq(inp.maturityDay, 67, 'maturity'); eq(inp.deliverableUsd, 100000, 'deliverable');
+  var r = E.policyCover(inp);
   eq(r.unhedgedLossVnd, 94720000, 'loss');
-  eq(E.fmt.pct(r.hedgeRatio), '52.3%'); eq(r.requiredUsd, 53000);
+  eq(E.fmt.pct(r.hedgeRatio), '52.3%'); eq(r.requiredUsd, 53000); eq(r.status, 'FEASIBLE');
 });
-test('P04', 'deliverable USD by Day 60: REF-DELAY 50,000, REF0 100,000', function () {
+test('P04', 'deliverable USD = receipts on/before maturity: REF-DELAY Day 60 50,000, Day 82 100,000; REF0 Day 67 100,000; override wins', function () {
   eq(E.deliverableUsd(ds('REF-DELAY'), 60), 50000);
-  eq(E.deliverableUsd(ds('REF0'), 60), 100000);
+  eq(E.deliverableUsd(ds('REF-DELAY'), 82), 100000);
+  eq(E.deliverableUsd(ds('REF0'), 67), 100000);
+  eq(E.deliverableUsd(ds('REF-DELAY'), 82, 30000), 30000, 'override');
+  var inp = E.policyInputs(ds('REF-DELAY'), { stressPct: 3.7, forwardRate: 25700, lossLimitVnd: 40000000, deliverableUsd: 50000 });
+  eq(inp.deliverableUsd, 50000, 'override via policyInputs');
+});
+test('P08', 'REF-DELAY at Day 45: existing cover 60,000, required 53,000, additional 0 (timing problem, not cover)', function () {
+  var inp = E.policyInputs(ds('REF-DELAY'), { stressPct: D.stressBands['3m'].bad, forwardRate: 25700, lossLimitVnd: 40000000 });
+  eq(inp.maturityDay, 82, 'maturity after delay'); eq(inp.deliverableUsd, 100000, 'deliverable by Day 82');
+  var r = E.policyCover(inp);
+  eq(r.existingCoverUsd, 60000, 'existing'); eq(r.requiredCoverUsd, 53000, 'required');
+  eq(r.additionalCoverUsd, 0, 'additional'); eq(r.status, 'FEASIBLE');
+});
+test('P09', 'additional cover = required - existing when positive (limit 30m, explicit deliverable 50,000, existing 20,000)', function () {
+  var r = pol({ lossLimitVnd: 30000000, existingHedgeUsd: 20000 });
+  eq(r.requiredCoverUsd, 60000); eq(r.existingCoverUsd, 20000); eq(r.additionalCoverUsd, 40000); eq(r.status, 'INFEASIBLE');
+  eq(pol({}).existingCoverUsd, 0, 'existing defaults to 0');
 });
 test('P05', 'edge: limit above unhedged loss -> cover 0%, USD 0', function () {
   var r = pol({ lossLimitVnd: 95000000 });
@@ -313,15 +341,26 @@ test('O01', 'REF-DELAY: mismatch USD 10,000; Path A base 2,548.0m, Path B base 2
   eq(o.paths[0].baseVnd, 2548000000); eq(o.paths[1].baseVnd, 2549400000);
   ok(!/recommend/i.test(JSON.stringify(o)), 'no recommendation');
 });
-test('O02', '1m moves 0.5/1.9/4.1% both ways; bad down: A VND 2,528,867,000, B VND 2,530,248,000', function () {
-  // Hand calc (floating rates x 0.981, swap legs and forward fixed):
-  // A = 1,542,000,000 - 10,000 x 24,819.3 + 50,000 x 24,721.2 - 1,000,000 = 2,528,867,000
-  // B = 1,542,000,000 - 253,000,000 + 253,400,000 + 40,000 x 24,721.2 - 1,000,000 = 2,530,248,000
+test('O02', '1m moves 0.5/1.9/4.1% both ways; bad down: A VND 2,528,819,500, B VND 2,530,210,000', function () {
+  // Hand calc, move -1.9% on unfixed rates; conversion keeps its fixed 50 points below the stressed benchmark:
+  // spot D60 = 25,300 x 0.981 = 24,819.3; benchmark D75 = 25,250 x 0.981 = 24,770.25; conversion = 24,720.25
+  // A = 1,542,000,000 - 10,000 x 24,819.3 + 50,000 x 24,720.25 - 1,000,000 = 2,528,819,500
+  // B = 1,542,000,000 - 253,000,000 + 253,400,000 + 40,000 x 24,720.25 - 1,000,000 = 2,530,210,000
   var o = E.maturityOptions(ds('REF-DELAY'), D.stressBands);
   var a = o.paths[0].scenarios, b = o.paths[1].scenarios;
   eq(JSON.stringify(a.map(function (s) { return [s.band, s.pct]; })), '[["typical",0.5],["bad",1.9],["severe",4.1]]');
-  eq(a[1].downVnd, 2528867000, 'A bad down'); eq(b[1].downVnd, 2530248000, 'B bad down');
+  eq(a[1].downVnd, 2528819500, 'A bad down'); eq(b[1].downVnd, 2530210000, 'B bad down');
   ok(a[1].upVnd > o.paths[0].baseVnd && b[1].upVnd > o.paths[1].baseVnd, 'up moves raise VND for a USD-long exporter');
+});
+test('O04', 'stressed conversion keeps a fixed 50-point spread below the stressed benchmark (not scaled)', function () {
+  // -1.9%: benchmark D75 24,770.25 -> conversion 24,720.25; +1.9%: 25,729.75 -> 25,679.75
+  var down = E.settle(ds('REF-DELAY'), 'A', { shift: -0.019 }), up = E.settle(ds('REF-DELAY'), 'A', { shift: 0.019 });
+  function conv(s) { return s.legs.filter(function (l) { return l.kind === 'conversion'; })[0]; }
+  eq(conv(down).rate, 24720.25, 'down conversion'); eq(conv(down).benchmarkRate, 24770.25, 'down benchmark');
+  eq(conv(up).rate, 25679.75, 'up conversion'); eq(conv(up).benchmarkRate - conv(up).rate, 50, 'spread 50 points');
+  eq(down.legs.filter(function (l) { return l.id === 'FWD-001'; })[0].rate, 25700, 'forward fixed');
+  var b = E.settle(ds('REF-DELAY'), 'B', { shift: -0.019 });
+  eq(b.legs.filter(function (l) { return l.id === 'SWAP-FAR-D75'; })[0].rate, 25340, 'swap fixed');
 });
 test('O03', 'REF0: no mismatch -> no options, numbers only', function () {
   var o = E.maturityOptions(ds('REF0'), D.stressBands);
@@ -367,6 +406,18 @@ test('V06', 'allocation capped: hedge cap = unhedged USD 40,000; term-change cap
   ok(r.warnings.some(function (w) { return w.code === 'ALLOCATION_CAPPED'; }));
   var t = E.validateConfirmation(conf({ usd: 25000, side: 'BUY', valueDay: 60 }), ds('REF-DELAY'), { purpose: 'term_change' });
   eq(t.allocation.capUsd, 10000); eq(t.allocation.allocatedUsd, 10000);
+});
+test('V07', 'capped allocation also raises OVER_HEDGE for the unallocated USD 10,000 (VND 255.0m at 25,500)', function () {
+  var c = conf({ usd: 50000 });
+  var r = E.validateConfirmation(c, ds('REF-DELAY'));
+  eq(r.exceptions.length, 1, 'one exception');
+  var x = r.exceptions[0];
+  eq(x.type, 'OVER_HEDGE'); eq(x.usd, 10000); eq(x.vnd, 255000000); eq(x.day, 82); eq(x.owner, 'CFO'); eq(x.severity, 'HIGH');
+  ok(x.sourceIds.indexOf('FWD-002') >= 0 && x.sourceIds.indexOf('INV-001') >= 0, 'sources');
+  eq(E.validateConfirmation(conf({}), ds('REF-DELAY')).exceptions.length, 0, 'none when within cap');
+  var d = ds('REF-DELAY'); d.forwards.push(c);
+  var ex = find(E.detectExceptions(d), 'OVER_HEDGE');
+  eq(ex.length, 1, 'portfolio view agrees'); eq(ex[0].usd, 10000);
 });
 
 // ---------------------------------------------------------------- audit hash chain

@@ -57,6 +57,13 @@ Role switcher: Treasury accountant / CFO / Partner bank (simulated). Chat drawer
   INFEASIBLE, goes to CFO. Historical 3-month 95th pct 3.7% → stressed 24,652.8 → 52.3%, USD 53,000.
 - Stress bands (month-end USD/VND, either direction): 1m 0.5/1.9/4.1%, 3m 0.9/3.7/6.5%, 6m 1.3/4.9/8.2%
   (typical/bad/severe).
+- Policy calculator details: stress is measured from the budget rate (the company's planning baseline).
+  Deliverable USD = receipts scheduled on or before the hedge maturity day (user can override).
+  Historical 52.3% case is the pre-delay view (maturity Day 67, deliverable 100,000 → feasible).
+  Output also: existing cover, required cover, additional cover = max(0, required - existing).
+  At Day 45 existing 60,000 >= required 53,000 → additional 0: the problem is timing, not cover.
+- Stress scenarios: one move applied to every unfixed rate (spot, benchmark, conversion); bank conversion
+  keeps a fixed 50-point spread below benchmark; forward and swap legs keep their contract rates.
 - New-hedge maturity rule: latest expected receipt day + 7-day buffer (Day 67 before delay, 82 after).
   Term-change swap far leg = the new receipt day (Day 75). Tenor 3–365 days.
 
