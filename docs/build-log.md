@@ -210,6 +210,15 @@ because the screens they addressed were redesigned; the block comment above the 
 - Fix: label text and help button wrapped in `<span class="field-label">` (inline-flex row).
 - Regression: R24 (markup); headless Chrome check: label top 319 px, "i" top 321 px – same line.
 
+### BUG-025 – "VND VND 253.0m" in the Options "Funding on Day 60" row (reported by the student, 2026-12-17)
+- Symptom: Options & approval → Compare the two responses → Funding on Day 60 read "VND VND 253.0m to buy USD 10,000"
+  (Path A) and "VND VND 253.0m for the near leg, returned as VND 253.4m" (Path B). Vietnamese text was correct.
+- How found: headless Chrome screenshot for report fig24a, then student review.
+- Root cause: the English i18n templates `dec.A.funding` and `dec.B.funding` started with "VND {v}", but {v} is already
+  formatted by vndM ("VND 253.0m"), so the currency was written twice.
+- Fix: js/i18n.js EN templates start with "{v}". No number changed.
+- Regression: R25 (exact EN text for both paths; no "VND VND" in EN, no doubled currency in VI). fig24a retaken.
+
 Language, help and sensitivity features added (not bugs): N01, N02, R18 (EN | VI), R19 (help popovers: aria-expanded,
 Escape, outside click), SN01, R22 (sensitivity and crossing 25,340).
 

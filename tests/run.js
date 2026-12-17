@@ -105,6 +105,25 @@ test('X02', 'edge: zero exposure -> net 0, cover 0, residual 0, no NaN', functio
   eq(x.netUsd, 0, 'net'); eq(x.hedgedUsd, 0, 'hedged'); eq(x.coverPct, 0, 'cover'); eq(x.residualUsd, 0, 'residual');
   eq(x.budgetVnd, 0, 'budget');
 });
+test('X10', 'REF0 + FWD-001 at USD 80,000 + identical FWD-002 USD 80,000 on INV-001 -> hedged 160,000, cover 160%, OVER_HEDGE USD 60,000', function () {
+  var d = ds('REF0');
+  d.forwards[0].usd = 80000;
+  var f2 = JSON.parse(JSON.stringify(d.forwards[0])); f2.id = 'FWD-002';
+  d.forwards.push(f2);
+  eq(f2.obligationId, 'INV-001', 'FWD-002 linked to INV-001');
+  var x = E.buildExposure(d);
+  eq(x.netUsd, 100000, 'net');
+  eq(x.hedgedUsd, 160000, 'hedged');
+  eq(x.coverPct, 160, 'cover %');
+  eq(x.residualUsd, -60000, 'residual');
+  eq(x.byObligation[0].hedgedUsd, 160000, 'INV-001 hedged');
+  var ex = find(E.detectExceptions(d), 'OVER_HEDGE');
+  eq(ex.length, 1, 'one OVER_HEDGE');
+  eq(ex[0].usd, 60000, 'over USD');
+  eq(ex[0].vnd, 1518000000, 'VND at Day-60 benchmark 25,300');
+  eq(ex[0].day, 60, 'day'); eq(ex[0].owner, 'CFO', 'owner'); eq(ex[0].severity, 'HIGH', 'severity');
+  eq(JSON.stringify(ex[0].sourceIds), '["FWD-001","FWD-002"]', 'sources');
+});
 
 // ---------------------------------------------------------------- ladder
 console.log('Ladder');
@@ -2067,6 +2086,16 @@ test('R24', 'banner shows only the chosen language (EN by default, VI after the 
   u.click('lang', { 'data-lang': 'en' });
   u.click('nav', { 'data-screen': 'exposure' }); u.click('ui-set', { 'data-key': 'exTab', 'data-val': 'policy' });
   ok(/<span class="field-label">Stress level <span class="help-wrap">/.test(u.el('main').innerHTML), 'label text and "i" share one inline row');
+});
+test('R25', 'Options "Funding on Day 60" row: Path A "VND 253.0m to buy USD 10,000", Path B "VND 253.0m for the near leg, returned as VND 253.4m"; currency never doubled (EN and VI)', function () {
+  var u = uiHarness({}); u.click('nav', { 'data-screen': 'decisions' });
+  var html = u.el('main').innerHTML;
+  ok(html.indexOf('VND 253.0m to buy USD 10,000 (illustrative gross outlay)') >= 0, 'Path A funding text');
+  ok(html.indexOf('VND 253.0m for the near leg, returned as VND 253.4m on Day 75') >= 0, 'Path B funding text');
+  ok(html.indexOf('VND VND') < 0, 'no doubled "VND VND" (EN)');
+  u.click('lang', { 'data-lang': 'vi' });
+  html = u.el('main').innerHTML;
+  ok(!/triệu VND triệu VND|VND VND/.test(html), 'no doubled currency (VI)');
 });
 
 // ---------------------------------------------------------------- formatting

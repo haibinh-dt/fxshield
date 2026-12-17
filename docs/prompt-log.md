@@ -587,3 +587,42 @@ browser check, bilingual README, change/test log, report alignment notes. "Do no
 - Result: 175 passed, 0 failed, 175 total (before: 145/145).
 
 **What I changed:** I asked for the simulation notice to show only in the selected language instead of both at once, and for the help button next to "Stress level" to sit on the same line as its label. Both were fixed test-first (R24 added, R18 changed with the reason recorded), 176/176 pass.
+
+## 2026-12-17 – Docs and evidence: X10, test totals, report screenshots
+
+**Prompt (short quote):** "Docs and evidence only. Do not change any feature or any finance number. … Add test X10 …
+replace every "175" test total … Retake the screenshots for the report with headless Chrome at 1440x900, EN, after Reset
+demo, into docs/ui/ (delete the old 13 files) … STOP with the file list and test results. Do not commit."
+
+**What Claude produced:**
+- tests/run.js: X10 (engine reference) – REF0 with FWD-001 at USD 80,000 plus an identical FWD-002 USD 80,000 on
+  INV-001 → buildExposure hedged USD 160,000, cover 160%, residual −60,000; detectExceptions → one OVER_HEDGE USD 60,000,
+  VND 1,518.0m (Day-60 benchmark 25,300), Day 60, CFO, HIGH, sources FWD-001 + FWD-002. Written before any code change;
+  it passed on its first run, so no app code was changed.
+- Result: before 176 passed, 0 failed, 176 total → after 177 passed, 0 failed, 177 total.
+- docs/report-facts.md and docs/report-alignment.md: test total 175 → 177; engine reference 46 → 47; UI smoke 23 → 24;
+  X10 added to the "all forwards on an invoice added" rule in the E3 mapping. The "175" in the 16 Dec file table is the
+  old bank-portal.html line count, not a test total, and was left as history.
+- docs/ui/: the 13 old screenshots deleted; 5 new ones from headless Chrome (throwaway profile, file://, 1440×900, EN,
+  after Reset demo), taken by a scratch DevTools-protocol driver outside the project that clicked the real controls –
+  no helper file was added to the project, so none had to be removed:
+  fig19-overview-ref-delay.png, fig21-policy-check.png, fig24a-approval-path-b.png (accountant prepared Path B with
+  evidence and submitted; CFO approved, ref APR-INV-001-D60-v1-…), fig24b-bank-portal.png (the hand-off URL created by
+  the accountant's bank-request button, loaded in the same headless browser; the pop-up round trip itself was not tested), fig25-settlement-ref-posting.png. No console errors.
+
+**What I changed:** ____
+
+## 2026-12-17 – Fix "VND VND 253.0m" and retake fig24a
+
+**Prompt (short quote):** "fix this and screenshot fig24a again VND VND 253.0m"
+
+**What Claude produced:**
+- tests/run.js: R25 written first (EN Funding on Day 60 text for Path A and Path B, no doubled currency in EN or VI).
+  Before the fix: 177 passed, 1 failed, 178 total (R25 failed on the doubled "VND VND").
+- js/i18n.js: EN `dec.A.funding` and `dec.B.funding` start with "{v}" instead of "VND {v}" (both paths were affected).
+  After: 178 passed, 0 failed, 178 total.
+- docs/build-log.md BUG-025; docs/report-facts.md and docs/report-alignment.md totals 177 → 178, UI smoke 24 → 25.
+- docs/ui/fig24a-approval-path-b.png retaken with the same scratch headless Chrome driver (1440×900, EN, after Reset
+  demo, CFO approved Path B); no console errors. The other four screenshots were not replaced.
+
+**What I changed:** ____

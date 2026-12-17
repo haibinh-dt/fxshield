@@ -5,10 +5,12 @@
 Source: the repository on 17 Dec 2026 after the master implementation prompt (branch fix2.0, not committed).
 Everything below the line "Source of every fact: … 16 Dec 2026" describes the earlier version and is kept as history.
 
-- Tests (`node tests/run.js`, 17 Dec 2026): **175 passed, 0 failed, 175 total**. Baseline before fix2.0: 145/145.
-  - engine reference 46/46 · policy & options 15/15 · workflow & approval 5/5 · partial bank data 6/6 ·
+- Tests (`node tests/run.js`, 17 Dec 2026): **178 passed, 0 failed, 178 total**. Baseline before fix2.0: 145/145.
+  - engine reference 47/47 · policy & options 15/15 · workflow & approval 5/5 · partial bank data 6/6 ·
     validation & import 24/24 · mapping 5/5 · open banking & confirmations 19/19 · rates 2/2 · language 2/2 ·
-    chatbot 24/24 · UI smoke 23/23 (stub DOM, no browser) · audit 4/4
+    chatbot 24/24 · UI smoke 25/25 (stub DOM, no browser) · audit 4/4
+  - X10 (engine reference): REF0 with FWD-001 at USD 80,000 + identical FWD-002 USD 80,000 on INV-001 → hedged
+    USD 160,000, cover 160%, OVER_HEDGE USD 60,000 (VND 1,518.0m at the Day-60 benchmark 25,300), sources FWD-001, FWD-002.
 - Held-out chatbot (report only): set 2 tests/chat-heldout.js 13/19 = 68.4% (SEEN); set 3 tests/chat-heldout-3.js
   14/19 = 73.7% (fresh, frozen 2026-12-17 before its first run; no tuning afterwards).
 - The report's "97 engine tests and 21 browser checks" (14 Dec) is not evidence for this version.

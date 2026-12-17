@@ -172,7 +172,7 @@
     'dec.row.transfer': ['USD between banks', 'Chuyển USD giữa ngân hàng'], 'dec.row.assume': ['Assumptions', 'Giả định'],
     'dec.A.what': ['The forward is delivered in full on {d}. The company buys the missing USD at the spot rate that day.', 'Hợp đồng kỳ hạn được giao đủ vào {d}. Công ty mua số USD còn thiếu theo tỷ giá giao ngay ngày đó.'],
     'dec.B.what': ['The bank buys back USD {usd} on {d} (near leg) and the company sells it again on {r} (far leg), when the late payment arrives.', 'Ngân hàng mua lại {usdv} vào {dn} (vế gần) và công ty bán lại vào {r} (vế xa), khi khoản thanh toán trễ về.'],
-    'dec.A.funding': ['VND {v} to buy USD {usd} (illustrative gross outlay)', '{v} để mua {usdv} (chi phí tham khảo)'], 'dec.B.funding': ['VND {v} for the near leg, returned as {f} on {r}', '{v} cho vế gần, nhận lại {f} vào {r}'],
+    'dec.A.funding': ['{v} to buy USD {usd} (illustrative gross outlay)', '{v} để mua {usdv} (chi phí tham khảo)'], 'dec.B.funding': ['{v} for the near leg, returned as {f} on {r}', '{v} cho vế gần, nhận lại {f} vào {r}'],
     'dec.A.certainty': ['Spot rate unknown until {d}', 'Chưa biết tỷ giá giao ngay đến {d}'], 'dec.B.certainty': ['Both swap legs fixed when the bank confirms', 'Cả hai vế cố định khi ngân hàng xác nhận'],
     'dec.A.again': ['Day-75 USD still unsold; the company carries the rate risk', 'USD ngày 75 vẫn chưa bán; công ty chịu rủi ro tỷ giá'],
     'dec.B.again': ['The far leg still needs USD on {r}: a new gap would appear then', 'Vế xa vẫn cần USD vào {r}: sẽ phát sinh thiếu hụt mới'],

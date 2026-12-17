@@ -8,14 +8,14 @@ be confirmed from the prototype or tests, so the group should verify before subm
 ## Test evidence (applies to Section 5, Fig.30, Appendix A, Appendix B row 8, Appendix E3 footer)
 
 - **Change.** "97 engine tests and 21 browser checks" describes the 14 Dec 2026 version. It is **not** evidence for
-  fix2.0. Current result, run 17 Dec 2026: `node tests/run.js` → **175 passed, 0 failed, 175 total** (includes 23 UI
+  fix2.0. Current result, run 17 Dec 2026: `node tests/run.js` → **178 passed, 0 failed, 178 total** (includes 25 UI
   tests that run ui.js against a stub DOM in Node – these are not browser checks).
 - **Change.** Browser evidence for fix2.0 is separate: a scripted headless Chrome and Edge run on `file://`
   (1366×768 and 1440×900, EN and VI, all 8 screens, console errors captured; plus a Chrome run of the approval workflow,
   blocked-pop-up fallback and partial/complete bank data). See docs/build-log.md "fix2.0 browser check". Do not count it
   as "21 browser checks"; it is a different, smaller kind of evidence.
 - **Change (E3).** The ids B02, B10, B14a, B14b, B15, B16, B18, B20 are old browser-check ids. Current test ids for the
-  same rules: late receipt gap → E01/E02/K01; all forwards on an invoice added → E05, V07; cover never exceeds deliverable
+  same rules: late receipt gap → E01/E02/K01; all forwards on an invoice added → E05, V07, X10; cover never exceeds deliverable
   → P02, V06; no quote, no calculation → PC02 (NEED_QUOTE); policy result 52.3% / USD 53,000 / Day 67 → P03; a
   confirmation counts once → V03, I11, R08; posting equals contract (0.5m) → E07; old rates marked → E06, Q01/Q02.
   "Uncertain receipts wait for a person" → **Check** (no current test located by title).
@@ -76,12 +76,12 @@ be confirmed from the prototype or tests, so the group should verify before subm
   handling, bilingual interface, redesign, simulated quote comparison) under a written master prompt; the group reviews
   the diff and commits.
 - **Change.** "The last recorded run, on 14 December, passed 97 engine tests and 21 browser checks" → keep as history if
-  wanted, but add the fix2.0 run: 175/175 on 17 Dec 2026, plus a separate headless browser check.
+  wanted, but add the fix2.0 run: 178/178 on 17 Dec 2026, plus a separate headless browser check.
 
 ## Appendix B – Prompt log
 
 - **Change.** Add a row 9: 17 Dec 2026 · "FXSHIELD | MASTER IMPLEMENTATION PROMPT" (financial controls, redesign, EN|VI,
-  quotes, import/banks/settlement/cases) · produced: fix2.0 code, 175 tests, docs · "What the group changed: ____"
+  quotes, import/banks/settlement/cases) · produced: fix2.0 code, 178 tests, docs · "What the group changed: ____"
   (student completion). Row 8's "97 tests, 21 browser checks" stays as the 14 Dec record.
 
 ## Appendix E – Financial logic and prototype testing
