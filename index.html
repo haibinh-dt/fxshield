@@ -10,46 +10,48 @@
   <aside class="sidebar" aria-label="FXShield">
     <div class="brand">
       <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
-        <path d="M12 2.2 19.6 5v6.1c0 4.9-3.2 8.8-7.6 10.7-4.4-1.9-7.6-5.8-7.6-10.7V5L12 2.2z" fill="#ED1C24"/>
+        <path d="M12 2.2 19.6 5v6.1c0 4.9-3.2 8.8-7.6 10.7-4.4-1.9-7.6-5.8-7.6-10.7V5L12 2.2z" fill="#CA2028"/>
         <path d="M8.4 12.1 11 14.6l4.6-5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <div>
         <div class="brand-name">FXShield</div>
-        <div class="brand-sub">FX exposure &amp; settlement control · USD/VND</div>
+        <div class="brand-sub" id="brand-sub">FX exposure &amp; settlement control · USD/VND</div>
       </div>
     </div>
     <nav class="sidenav" id="nav" aria-label="Screens"></nav>
     <div class="sidebar-foot">
-      <label class="ctl role-ctl">Role
+      <label class="ctl role-ctl"><span id="lbl-role">Role (simulated)</span>
         <select id="sel-role">
           <option value="ACCOUNTANT">Treasury accountant</option>
           <option value="CFO">CFO</option>
         </select>
       </label>
-      <div class="segmented" role="group" aria-label="Role">
-        <button type="button" class="seg" id="role-seg-ACCOUNTANT" data-action="role-seg" data-role="ACCOUNTANT">Treasury accountant</button>
-        <button type="button" class="seg" id="role-seg-CFO" data-action="role-seg" data-role="CFO">CFO</button>
-      </div>
+      <p class="role-note" id="role-note">Client-side role switch for the demo – not a login.</p>
     </div>
   </aside>
 
   <div class="shell">
     <div class="appbar">
       <header class="topbar">
-        <div class="topbar-title" aria-hidden="true"></div>
+        <div class="company"><span class="k" id="lbl-company">Company</span> <b>SYN-GARMENT</b></div>
         <div class="controls">
-          <label class="ctl">Dataset
+          <label class="ctl"><span id="lbl-scenario">Demo scenario</span>
             <select id="sel-dataset">
-              <option value="REF-DELAY">REF-DELAY</option>
               <option value="REF0">REF0</option>
+              <option value="REF-DELAY">REF-DELAY</option>
               <option value="REF-POSTING">REF-POSTING</option>
             </select>
           </label>
-          <div class="asof" id="asof">As of Day –</div>
-          <button type="button" class="btn btn-ghost" data-action="reset">Reset demo</button>
+          <div class="asof" id="asof">As of –</div>
+          <div class="lang-toggle" id="lang-toggle" role="group" aria-label="Language / Ngôn ngữ"></div>
+          <button type="button" class="btn btn-ghost" id="btn-reset" data-action="reset">Reset demo</button>
         </div>
       </header>
-      <div class="banner" role="note">Synthetic data – decision support only – no trading, payments or advice</div>
+      <div class="banner" role="note">
+        <span id="banner-en">Synthetic data – decision support only – no trading, payments or advice</span>
+        <span class="banner-vi" id="banner-vi" lang="vi" hidden></span>
+      </div>
+      <div class="refstrip" id="refstrip"></div>
     </div>
     <main class="main" id="main"></main>
   </div>
@@ -63,6 +65,9 @@
   <script src="js/engine.js"></script>
   <script src="js/import.js"></script>
   <script src="js/openapi.js"></script>
+  <script src="js/workflow.js"></script>
+  <script src="js/quotes.js"></script>
+  <script src="js/i18n.js"></script>
   <script src="js/chat.js"></script>
   <script src="js/ui.js"></script>
 </body>

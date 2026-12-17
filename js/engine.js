@@ -15,7 +15,9 @@
   var OWNER = {
     MATURITY_MISMATCH: 'Treasury accountant', LIQUIDITY_SHORTFALL: 'CFO', OVER_HEDGE: 'CFO',
     POSTING_DIFFERENCE: 'Treasury accountant', FEE_REVIEW: 'Treasury accountant', STALE_RATE: 'Treasury accountant',
-    EXPECTED_RECEIPT_MISSING: 'Treasury accountant', SWAP_POSTED_WITHOUT_CONFIRMATION: 'Treasury accountant'
+    EXPECTED_RECEIPT_MISSING: 'Treasury accountant', SWAP_POSTED_WITHOUT_CONFIRMATION: 'Treasury accountant',
+    DUPLICATE_POSTING: 'Treasury accountant', POSTING_MISSING: 'Treasury accountant', APPROVAL_UNVERIFIED: 'CFO',
+    INTERBANK_TRANSFER_REQUIRED: 'Treasury accountant'
   };
   var SEVERITY_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
   var GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
@@ -35,7 +37,8 @@
   // (fraction, e.g. -0.019) for stress tests; observed/fixed rates (forward, swap) are never moved.
   // The benchmark is moved by the shift; a bank rate keeps its fixed spread in points to the moved benchmark
   // (e.g. conversion 50 points below), so the spread is not scaled.
-  function rateFinder(d, shift) {
+  // overrides = { 'conversion:75': 25340 } replaces one rate (sensitivity views); the record id is kept for tracing.
+  function rateFinder(d, shift, overrides) {
     shift = shift || 0;
     function rec(use, day) {
       return (d.rates || []).filter(function (x) { return x.use === use && x.day === day; })[0] || null;
@@ -43,6 +46,7 @@
     function get(use, day) {
       var r = rec(use, day);
       if (!r) return null;
+      if (overrides && overrides[use + ':' + day] != null) return { id: r.id, rate: overrides[use + ':' + day], bank: r.bank || null, type: r.type, overridden: true };
       var value = r.rate;
       if (r.scenario && shift) {
         var bm = use === 'benchmark' ? null : rec('benchmark', day);
@@ -125,6 +129,44 @@
     };
   }
 
+  // USD position per bank (same events as the ladder plus recorded USD transfers between the company's own accounts).
+  // A bank that goes negative while the company as a whole is not needs a transfer; FXShield never assumes one.
+  // Events without a bank (e.g. an imported schedule line with no receiving bank) sit in UNASSIGNED.
+  function bankPositions(d, opts) {
+    var L = buildLadder(d, opts), open = {}, fed = {};
+    Object.keys(d.feeds || {}).forEach(function (b) {
+      fed[b] = true;
+      (d.feeds[b].accounts || []).forEach(function (a) { if (a.currency === 'USD') open[b] = (open[b] || 0) + a.balance; });
+    });
+    (d.usdBalances || []).forEach(function (x) { if (!fed[x.bank]) open[x.bank] = (open[x.bank] || 0) + (x.usd || 0); });
+    var ev = L.events.map(function (e) { return { day: e.day, usd: e.usd, bank: e.bank || 'UNASSIGNED', sourceId: e.sourceId }; });
+    (d.postings || []).forEach(function (p) {
+      if (p.kind === 'TRANSFER' && p.usd) ev.push({ day: p.day, usd: p.usd, bank: p.bank, sourceId: p.id, transfer: true });
+    });
+    ev.sort(function (a, b) { return a.day - b.day || ((a.usd >= 0) === (b.usd >= 0) ? 0 : (a.usd >= 0 ? -1 : 1)); });
+    var bal = {}, total = 0, byDay = {}, banks = {};
+    Object.keys(open).forEach(function (b) { bal[b] = open[b]; total += open[b]; banks[b] = true; });
+    var days = uniq(ev.map(function (e) { return e.day; }));
+    var out = [];
+    days.forEach(function (day) {
+      var prev = clone(bal);
+      ev.filter(function (e) { return e.day === day; }).forEach(function (e) {
+        banks[e.bank] = true; bal[e.bank] = (bal[e.bank] || 0) + e.usd; total += e.usd;
+      });
+      byDay[day] = { total: total, banks: clone(bal) };
+      if (total < 0) return; // a company-wide shortfall is reported as LIQUIDITY_SHORTFALL
+      Object.keys(bal).forEach(function (b) {
+        var increase = Math.min(prev[b] || 0, 0) - bal[b]; // only a deficit created on this day, not one carried forward
+        if (bal[b] < 0 && increase > 0 && b !== 'UNASSIGNED') {
+          var from = Object.keys(bal).filter(function (x) { return x !== b && bal[x] > 0; });
+          out.push({ day: day, toBank: b, usd: increase, fromBanks: from,
+            sourceIds: uniq(ev.filter(function (e) { return e.day === day; }).map(function (e) { return e.sourceId; })) });
+        }
+      });
+    });
+    return { byDay: byDay, banks: Object.keys(banks).sort(), transfersNeeded: out };
+  }
+
   // ---------------------------------------------------------------- maturity rules
   // Forward SELL deliveries that are due before the matching USD receipts arrive.
   function computeMismatches(d) {
@@ -175,7 +217,7 @@
   // 'NONE' = no mismatch handling. opts.shift = scenario move applied to scenario rates.
   function settle(d, pathId, opts) {
     opts = opts || {};
-    var R = rateFinder(d, opts.shift || 0);
+    var R = rateFinder(d, opts.shift || 0, opts.overrides);
     var legs = [], usedIds = {};
     function legId(base) { var id = base, n = 2; while (usedIds[id]) id = base + '-' + (n++); usedIds[id] = true; return id; }
     function addLeg(id, kind, side, usd, rate, day, bank, rateId) {
@@ -217,28 +259,38 @@
       }
       pathApplied = true;
     }
-    // Net USD per day after receipts/payments and legs; surplus is converted to VND the same day.
+    // Net USD per day after receipts/payments and legs. Surplus USD is converted to VND on the day it arrives, except
+    // the USD that a later delivery on the same path still needs (kept as USD, never converted automatically).
     var net = {};
     function add(day, usd) { net[day] = (net[day] || 0) + usd; }
     (d.obligations || []).forEach(function (o) { o.schedule.forEach(function (s) { add(s.day, oblSign(o) * s.usd); }); });
     legs.forEach(function (l) { add(l.day, l.side === 'SELL' ? -l.usd : l.usd); });
     var days = Object.keys(net).map(Number).sort(function (a, b) { return a - b; });
+    var carry = 0, reserved = [];
     for (i = 0; i < days.length; i++) {
-      var day = days[i], n = net[day];
-      if (n < 0) return fail('SHORTFALL_UNRESOLVED', 'USD ' + groupNum(-n, 0) + ' short on Day ' + day + '.', { day: day });
-      if (n > 0) {
+      var day = days[i];
+      carry += net[day];
+      if (carry < 0) return fail('SHORTFALL_UNRESOLVED', 'USD ' + groupNum(-carry, 0) + ' short on Day ' + day + '.', { day: day });
+      var need = 0, run = 0;
+      for (var j = i + 1; j < days.length; j++) { run += net[days[j]]; if (-run > need) need = -run; }
+      var convUsd = carry - need;
+      if (need > 0 && carry > 0) reserved.push({ day: day, usd: Math.min(carry, need) });
+      if (convUsd > 0) {
         var c = R.get('conversion', day);
         if (!c) return fail('MISSING_RATE', 'No conversion rate for Day ' + day + '.', { day: day });
-        err = addLeg('CONV-D' + day, 'conversion', 'SELL', n, c.rate, day, c.bank, c.id);
+        err = addLeg('CONV-D' + day, 'conversion', 'SELL', convUsd, c.rate, day, c.bank, c.id);
         if (err) return err;
+        carry -= convUsd;
       }
     }
     var charges = clone(d.charges || []);
     var expectedVnd = sum(legs, function (l) { return l.vnd; }) - sum(charges, function (c) { return c.vnd; });
 
-    // Bank postings: use the bank's postings when the dataset has them, else simulate exact postings.
+    // Bank postings are matched per leg by reference AND bank. A leg with no posting is MISSING only when that bank's
+    // data covers the leg's day; before the day it is NOT_DUE; after it, without data from that bank, AWAITING_DATA
+    // (a pending connection, never a loss). Two postings for one leg = DUPLICATE.
     var postings = d.postings || [];
-    var useBank = postings.length > 0;
+    var asOfDay = d.asOf ? d.asOf.day : null;
     var items = legs.map(function (l) {
       return { ref: l.id, kind: 'FX', legKind: l.kind, usd: l.usd, rate: l.rate, day: l.day, bank: l.bank, expectedVnd: l.vnd, label: null };
     }).concat(charges.map(function (c) {
@@ -246,26 +298,116 @@
     }));
     var referenced = {};
     var checks = items.map(function (it) {
-      var p = useBank ? postings.filter(function (x) { return x.ref === it.ref; })[0] : null;
-      if (p) referenced[p.id] = true;
-      var posted = useBank ? (p ? p.vnd : null) : it.expectedVnd;
+      var ps = postings.filter(function (x) { return x.ref === it.ref && (!it.bank || !x.bank || x.bank === it.bank); });
+      ps.forEach(function (p) { referenced[p.id] = true; });
+      // No double counting: a second posting for the same leg is held out of every total (duplicateVnd) and flagged
+      // DUPLICATE_POSTING until the bank explains it; only the first posting counts.
+      var posted = ps.length ? ps[0].vnd : null;
+      var duplicateVnd = ps.length > 1 ? sum(ps.slice(1), function (p) { return p.vnd; }) : 0;
       var diff = posted == null ? null : posted - it.expectedVnd;
+      var obs = it.bank ? observedThroughDay(d, it.bank) : null;
+      var status;
+      if (ps.length > 1) status = 'DUPLICATE';
+      else if (ps.length === 1) status = diff === 0 ? 'MATCHED' : 'DIFFERENCE';
+      else if (obs != null && obs >= it.day) status = 'MISSING';
+      else if (asOfDay == null || it.day >= asOfDay) status = 'NOT_DUE';
+      else status = 'AWAITING_DATA';
       return { ref: it.ref, kind: it.kind, legKind: it.legKind || null, usd: it.usd, rate: it.rate, day: it.day, bank: it.bank,
-        expectedVnd: it.expectedVnd, postedVnd: posted, diffVnd: diff,
-        status: posted == null ? 'MISSING' : (diff === 0 ? 'MATCHED' : 'DIFFERENCE'),
-        postingId: p ? p.id : null, description: p ? p.description : it.label, simulated: !useBank };
+        expectedVnd: it.expectedVnd, postedVnd: posted, diffVnd: diff, duplicateVnd: duplicateVnd, status: status,
+        postingId: ps.length ? ps[0].id : null, postingIds: ps.map(function (p) { return p.id; }),
+        description: ps.length ? ps[0].description : it.label, simulated: ps.length === 0 };
     });
     var benchmarks = {};
     days.forEach(function (dd) { var b = R.bench(dd); if (b != null) benchmarks[dd] = b; });
+    var realCount = checks.filter(function (c) { return c.postedVnd != null; }).length;
+    var open = checks.filter(function (c) { return c.status === 'MISSING' || c.status === 'AWAITING_DATA' || c.status === 'NOT_DUE'; });
+    var kind = (!realCount && checks.every(function (c) { return c.status === 'NOT_DUE'; })) ? 'PROJECTED' : (open.length ? 'PARTIAL' : 'ACTUAL');
+    var recorded = sum(checks, function (c) { return c.postedVnd || 0; });
+    var coverage = dataCoverage(d, checks);
     return {
       ok: true, path: pathId, pathApplied: pathApplied, shift: opts.shift || 0,
-      legs: legs, charges: charges, benchmarks: benchmarks,
+      legs: legs, charges: charges, benchmarks: benchmarks, reservedUsd: reserved,
       expectedVnd: expectedVnd,
-      bankRecordedVnd: sum(checks, function (c) { return c.postedVnd || 0; }),
-      postingsSource: useBank ? 'bank' : 'simulated',
+      outcomeKind: kind,
+      recordedVnd: recorded,
+      // PROJECTED: the projection itself; ACTUAL: what the banks posted; PARTIAL: no final figure (null).
+      bankRecordedVnd: kind === 'PROJECTED' ? expectedVnd : (kind === 'ACTUAL' ? recorded : null),
+      observedVnd: recorded,
+      outstandingExpectedVnd: sum(open, function (c) { return c.expectedVnd; }),
+      coverage: coverage,
+      postingsSource: realCount ? 'bank' : 'simulated',
       postingChecks: checks,
       unmatchedPostings: postings.filter(function (p) { return !referenced[p.id] && p.vnd !== 0; }).map(function (p) { return p.id; })
     };
+  }
+
+  // Which banks must report before the result is final, and what FXShield has from each. Expected banks = banks of the
+  // settlement legs, charges and scheduled receipts up to the last leg day. Status per bank:
+  // RECEIVED (data covers the last day needed) / NOT_YET_DUE (the as-of day is not past that day) / STALE (data stops
+  // before that day) / NOT_RECEIVED (no data at all) / REVOKED / EXPIRED (consent ended and nothing else covers it).
+  function dataCoverage(d, checks) {
+    var asOfDay = d.asOf ? d.asOf.day : null, needed = {}, lastLeg = null;
+    checks = checks || [];
+    checks.forEach(function (c) {
+      if (!c.bank) return;
+      needed[c.bank] = Math.max(needed[c.bank] == null ? -1 : needed[c.bank], c.day);
+      lastLeg = lastLeg == null ? c.day : Math.max(lastLeg, c.day);
+    });
+    (d.obligations || []).forEach(function (o) {
+      o.schedule.forEach(function (s) {
+        var b = s.receivingBank || s.payingBank;
+        if (b && (lastLeg == null || s.day <= lastLeg)) needed[b] = Math.max(needed[b] == null ? -1 : needed[b], s.day);
+      });
+    });
+    var banks = Object.keys(needed).sort().map(function (bank) {
+      var obs = observedThroughDay(d, bank), need = needed[bank];
+      var c = d.consents && d.consents[bank];
+      var revoked = !!(c && (c.status === 'REVOKED' || c.revokedAt));
+      var expired = !!(c && !revoked && asOfDay != null && asOfDay > c.expiresDay);
+      var source = (d.feeds && d.feeds[bank]) ? 'FEED' : ((d.statementObserved && d.statementObserved[bank] != null) ? 'STATEMENT'
+        : ((d.postings || []).some(function (p) { return p.bank === bank; }) ? 'DATASET' : null));
+      var status;
+      if (obs != null && obs >= need) status = 'RECEIVED';
+      else if (asOfDay != null && asOfDay <= need) status = 'NOT_YET_DUE';
+      else if (!source && revoked) status = 'REVOKED';
+      else if (!source && expired) status = 'EXPIRED';
+      else if (obs == null) status = 'NOT_RECEIVED';
+      else status = 'STALE';
+      var legsHere = checks.filter(function (x) { return x.bank === bank; });
+      return { bank: bank, neededThroughDay: need, observedThroughDay: obs, source: source, status: status,
+        legs: legsHere.map(function (x) { return x.ref; }),
+        missingRefs: legsHere.filter(function (x) { return x.status === 'MISSING'; }).map(function (x) { return x.ref; }),
+        awaitingRefs: legsHere.filter(function (x) { return x.status === 'AWAITING_DATA'; }).map(function (x) { return x.ref; }) };
+    });
+    var received = banks.filter(function (b) { return b.status === 'RECEIVED'; }).length;
+    return { banks: banks, expectedCount: banks.length, receivedCount: received,
+      complete: banks.length > 0 && received === banks.length,
+      due: banks.some(function (b) { return b.status !== 'NOT_YET_DUE'; }),
+      missing: banks.filter(function (b) { return b.status !== 'RECEIVED' && b.status !== 'NOT_YET_DUE'; }).map(function (b) { return b.bank; }) };
+  }
+
+  // Sensitivity of both paths to one unfixed rate (default: the delayed-receipt conversion rate), all else fixed.
+  // Values come from settle() with that rate replaced, so they follow the cash flows. The crossing rate (where both
+  // paths give the same VND) is solved from the two linear outcomes; null when the lines are parallel.
+  function conversionSensitivity(d, opts) {
+    opts = opts || {};
+    var mism = computeMismatches(d);
+    if (!mism.length) return { ok: false, error: 'NO_MISMATCH' };
+    var day = opts.day != null ? opts.day : mism[0].newReceiptDay;
+    var rates = opts.rates || [25100, 25200, 25300, 25340, 25400, 25500];
+    function val(path, r) { var o = {}; o['conversion:' + day] = r; var s = settle(d, path, { overrides: o }); return s.ok ? s.expectedVnd : null; }
+    var rows = rates.map(function (r) { return { rate: r, aVnd: val('A', r), bVnd: val('B', r) }; });
+    var r1 = rates[0], r2 = rates[rates.length - 1];
+    var a1 = val('A', r1), a2 = val('A', r2), b1 = val('B', r1), b2 = val('B', r2), crossing = null;
+    if ([a1, a2, b1, b2].every(function (x) { return x != null; })) {
+      var sa = (a2 - a1) / (r2 - r1), sb = (b2 - b1) / (r2 - r1);
+      if (Math.abs(sa - sb) > 1e-9) {
+        var x = r1 + (b1 - a1) / (sa - sb);
+        crossing = { rate: roundRate(x), vnd: Math.round(a1 + sa * (x - r1)), slopeAUsd: Math.round(sa), slopeBUsd: Math.round(sb) };
+      }
+    }
+    return { ok: true, day: day, rows: rows, crossing: crossing,
+      held: { spotDay: mism[0].day, note: 'Only the Day ' + day + ' conversion rate varies; spot, swap legs, forward and charges keep their values.' } };
   }
 
   // ---------------------------------------------------------------- variance bridge
@@ -291,9 +433,12 @@
       fees: -sum(s.charges, function (c) { return c.vnd; })
     };
     var explained = budget + comp.market + comp.forward + comp.swap + comp.spread + comp.fees;
+    var final = s.bankRecordedVnd != null;
     return {
       ok: true, path: s.path, budgetVnd: budget, components: comp, explainedVnd: explained,
-      bankRecordedVnd: s.bankRecordedVnd, residualVnd: s.bankRecordedVnd - explained,
+      outcomeKind: s.outcomeKind || null, complete: final,
+      // PARTIAL bank data: no bank-recorded total and no residual (a pending source is not an unexplained difference).
+      bankRecordedVnd: s.bankRecordedVnd, residualVnd: final ? s.bankRecordedVnd - explained : null,
       modelGapVnd: s.expectedVnd - explained // 0 when the model fully explains its own computed actual
     };
   }
@@ -358,36 +503,52 @@
     var settlement = opts.settlement ||
       ((d.postings && d.postings.length && d.settledPath) ? settle(d, d.settledPath) : null);
     var resolvedBy = (settlement && settlement.ok && settlement.pathApplied) ? settlement.path : null;
-    // Path A (spot) or a settled dataset closes the mismatch. Path B is only "swap requested from bank":
-    // it stays open (AWAITING_BANK_CONFIRMATION, MEDIUM) until a matching swap confirmation is recorded.
+    // Approval is not execution. The mismatch closes only on evidence that the USD was actually provided:
+    // Path A = a bank posting of the spot purchase (ref SPOT-D<day>); Path B = a validated swap confirmation
+    // (a contracted cash flow already in the ladder). Approved but not executed: PLAN_APPROVED (still open).
+    // Path B requested, no confirmation yet: AWAITING_BANK_CONFIRMATION (still open).
+    var mismAll = computeMismatches(d);
+    var spotEvidence = mismAll.length > 0 && mismAll.every(function (m) {
+      return (d.postings || []).some(function (p) { return p.ref === 'SPOT-D' + m.day && p.usd > 0; });
+    });
+    var swapEvidence = allSwapsConfirmed(d);
     var mismatchStatus = 'OPEN';
-    if (resolvedBy) {
-      mismatchStatus = (resolvedBy === 'B' && !d.settledPath && !allSwapsConfirmed(d)) ? 'AWAITING_BANK_CONFIRMATION' : 'RESOLVED';
-    }
-    var mismatchSeverity = mismatchStatus === 'AWAITING_BANK_CONFIRMATION' ? 'MEDIUM' : 'HIGH';
+    if (spotEvidence || swapEvidence) mismatchStatus = 'RESOLVED';
+    else if (resolvedBy === 'A') mismatchStatus = 'PLAN_APPROVED';
+    else if (resolvedBy === 'B') mismatchStatus = 'AWAITING_BANK_CONFIRMATION';
+    if (mismatchStatus === 'RESOLVED') resolvedBy = swapEvidence ? 'B' : 'A';
+    var mismatchSeverity = (mismatchStatus === 'AWAITING_BANK_CONFIRMATION' || mismatchStatus === 'PLAN_APPROVED') ? 'MEDIUM' : 'HIGH';
+    var asOfDayX = d.asOf ? d.asOf.day : null;
+    var evidenceIds = spotEvidence ? (d.postings || []).filter(function (p) { return /^SPOT-D/.test(p.ref) && p.usd > 0; }).map(function (p) { return p.id; })
+      : (swapEvidence ? (d.swapConfirmations || []).map(function (c) { return c.id; }) : []);
     function vndAt(usd, day, fallbackRate) {
       var bm = R.bench(day);
       return bm != null ? vnd(usd, bm) : (fallbackRate ? vnd(usd, fallbackRate) : null);
     }
     function push(type, severity, x) { out.push(makeException(type, severity, x)); }
-    var resolvedText = mismatchStatus === 'RESOLVED' ? ' Settled via Path ' + resolvedBy + '.'
-      : (mismatchStatus === 'AWAITING_BANK_CONFIRMATION' ? ' Path B: swap requested from bank; closes when a validated swap confirmation is received from the bank platform.' : '');
+    var resolvedText = mismatchStatus === 'RESOLVED' ? ' Covered via Path ' + resolvedBy + ' (evidence ' + evidenceIds.join(', ') + ').'
+      : (mismatchStatus === 'AWAITING_BANK_CONFIRMATION' ? ' Path B: swap requested from bank; closes when a validated swap confirmation is received from the bank platform.'
+      : (mismatchStatus === 'PLAN_APPROVED' ? ' Path A approved: spot purchase planned for Day ' + (mismAll[0] && mismAll[0].day) + '; the gap stays open until the bank posts the purchase.' : ''));
+    var caseIdOf = function (m) { return 'CASE-' + m.obligationId + '-D' + m.day; };
 
-    computeMismatches(d).forEach(function (m) {
+    mismAll.forEach(function (m) {
       var f = (d.forwards || []).filter(function (x) { return x.id === m.forwardId; })[0];
       push('MATURITY_MISMATCH', mismatchSeverity, {
         usd: m.usd, vnd: vndAt(m.usd, m.day, f && f.rate), day: m.day,
         sourceIds: uniq([m.obligationId, m.forwardId].concat(m.changeIds)),
-        status: mismatchStatus, newReceiptDay: m.newReceiptDay,
+        status: mismatchStatus, newReceiptDay: m.newReceiptDay, caseId: caseIdOf(m), forwardId: m.forwardId, obligationId: m.obligationId,
+        historical: mismatchStatus === 'RESOLVED' && asOfDayX != null && m.day < asOfDayX, evidenceIds: evidenceIds,
         message: m.forwardId + ' delivers USD ' + groupNum(m.usd, 0) + ' more on Day ' + m.day +
           ' than ' + m.obligationId + ' is scheduled to receive by then.' + resolvedText,
         action: 'Compare maturity options (Path A spot cover / Path B term-change swap to Day ' + m.newReceiptDay + ') and record the decision.'
       });
     });
     buildLadder(d, { openingBalances: opts.openingBalances }).shortfalls.forEach(function (s) {
-      push('LIQUIDITY_SHORTFALL', 'HIGH', { // stays HIGH while Path B awaits the bank: the cash gap is real until confirmed
+      var linkedM = mismAll.filter(function (m) { return m.day === s.day; })[0];
+      push('LIQUIDITY_SHORTFALL', 'HIGH', { // stays HIGH until executed: the cash gap is real until the USD is provided
         usd: s.usd, vnd: vndAt(s.usd, s.day), day: s.day, sourceIds: s.sourceIds,
-        status: mismatchStatus,
+        status: linkedM ? mismatchStatus : 'OPEN', caseId: linkedM ? caseIdOf(linkedM) : null,
+        historical: !!linkedM && mismatchStatus === 'RESOLVED' && asOfDayX != null && s.day < asOfDayX, evidenceIds: linkedM ? evidenceIds : [],
         message: 'USD balance across banks falls to -' + groupNum(s.usd, 0) + ' on Day ' + s.day + '.' + resolvedText,
         action: 'CFO to approve how the USD ' + groupNum(s.usd, 0) + ' is funded before Day ' + s.day + '.'
       });
@@ -406,6 +567,22 @@
     }
     if (settlement && settlement.ok) {
       settlement.postingChecks.forEach(function (c) {
+        if (c.status === 'DUPLICATE') {
+          push('DUPLICATE_POSTING', 'HIGH', {
+            usd: c.usd || null, vnd: c.duplicateVnd, day: c.day, sourceIds: uniq([c.ref].concat(c.postingIds)), bank: c.bank,
+            expectedVnd: c.expectedVnd, postedVnd: c.postedVnd, duplicateVnd: c.duplicateVnd,
+            message: c.bank + ' has ' + c.postingIds.length + ' postings for ' + c.ref + ' (' + c.postingIds.join(', ') + '); expected one. ' +
+              'Only the first is counted; ' + fmt.vndM(c.duplicateVnd) + ' is held out of the totals.',
+            action: 'Ask ' + c.bank + ' whether the entry was booked twice; do not count it twice.'
+          });
+        }
+        if (c.kind === 'FX' && c.status === 'MISSING') {
+          push('POSTING_MISSING', 'MEDIUM', {
+            usd: c.usd, vnd: c.expectedVnd, day: c.day, sourceIds: [c.ref], bank: c.bank, expectedVnd: c.expectedVnd,
+            message: c.bank + ' data covers Day ' + c.day + ' but has no entry for ' + c.ref + ' (expected ' + fmt.vndM(c.expectedVnd) + ').',
+            action: 'Check whether the deal settled; ask ' + c.bank + ' for the advice.'
+          });
+        }
         if (c.kind === 'FX' && c.status === 'DIFFERENCE') {
           push('POSTING_DIFFERENCE', Math.abs(c.diffVnd) >= 1000000 ? 'HIGH' : 'MEDIUM', {
             usd: c.usd, vnd: c.diffVnd, day: c.day, sourceIds: uniq([c.ref, c.postingId]),
@@ -480,6 +657,28 @@
         });
       }
     });
+    // A bank confirmation is a real contract and stays in the books, but it closes nothing without a verified internal
+    // approval: it is kept as external evidence ("Bank confirmation received · Internal approval unverified").
+    (d.swapConfirmations || []).forEach(function (c) {
+      if (c.approval === 'VERIFIED' || c.approval == null) return; // null = recorded before approvals existed (tests)
+      if (c.postReview) return;
+      push('APPROVAL_UNVERIFIED', 'HIGH', {
+        usd: c.usd, vnd: null, day: c.nearDay, sourceIds: uniq([c.id, c.obligationId]), bank: c.bank, approval: c.approval,
+        caseId: 'CASE-' + c.obligationId + '-D' + c.nearDay,
+        message: 'Bank confirmation ' + c.id + ' received · internal approval ' + (c.approval === 'CONFLICT' ? 'conflicts with the approved plan' : 'unverified') +
+          ' (' + (c.approvalNote || 'no matching approved plan') + ').',
+        action: 'CFO to review the deal after execution and record the outcome; the original approval cannot be created afterwards.'
+      });
+    });
+    // Same-day USD at one bank cannot meet a delivery at another bank unless a transfer is arranged.
+    bankPositions(d, { openingBalances: opts.openingBalances }).transfersNeeded.forEach(function (t) {
+      push('INTERBANK_TRANSFER_REQUIRED', 'MEDIUM', {
+        usd: t.usd, vnd: null, day: t.day, sourceIds: t.sourceIds, bank: t.toBank, fromBanks: t.fromBanks,
+        message: t.toBank + ' needs USD ' + groupNum(t.usd, 0) + ' on Day ' + t.day + ' that is expected at ' + t.fromBanks.join(', ') +
+          '. FXShield does not assume a transfer between banks; none is recorded yet.',
+        action: 'Arrange and evidence a USD ' + groupNum(t.usd, 0) + ' transfer to ' + t.toBank + ' for Day ' + t.day + ' (same-day transfer is an assumption).'
+      });
+    });
     (d.rates || []).forEach(function (r) {
       var limit = STALE_MINUTES[r.type];
       if (!limit || r.scenario || !d.asOf || r.day < d.asOf.day) return;
@@ -525,10 +724,13 @@
   // Policy calculator defaults: ONE place, read by screen 3 (ui.js) and by the chatbot (chat.js) so they cannot drift.
   // The forward default is the first forward's contract rate (FWD-001 25,700 in the reference data).
   var POLICY_DEFAULTS = { horizon: '3m', level: 'bad', lossLimitVnd: 40000000 };
+  var EXERCISE = { stressRate: 24700, forwardRate: 25700 };
   function policyDefaults(d) {
     var f = d && d.forwards && d.forwards.length ? d.forwards[0] : null;
     return { horizon: POLICY_DEFAULTS.horizon, level: POLICY_DEFAULTS.level, lossLimitVnd: POLICY_DEFAULTS.lossLimitVnd,
-      lossLimitM: String(POLICY_DEFAULTS.lossLimitVnd / 1e6), forwardRate: f ? f.rate : null, forwardId: f ? f.id : null };
+      lossLimitM: String(POLICY_DEFAULTS.lossLimitVnd / 1e6), forwardRate: f ? f.rate : null, forwardId: f ? f.id : null,
+      // "Start with no hedge" exercise (report Section 5 Step 4 / Appendix E2): stress rate 24,700 and forward 25,700.
+      exerciseStressRate: EXERCISE.stressRate, exerciseForwardRate: EXERCISE.forwardRate };
   }
   function policyCover(p) {
     var Q = p.exposureUsd, s = p.direction === 'PAYABLE' ? -1 : 1;
@@ -581,6 +783,74 @@
     if (existing) {
       r.explanation += ' Existing cover USD ' + groupNum(existing, 0) + '; additional cover USD ' + groupNum(r.additionalCoverUsd, 0) + '.';
     }
+    return r;
+  }
+
+  // ---------------------------------------------------------------- policy check on a real invoice (keeps existing hedges)
+  // For one invoice with Q USD, budget B, stress rate S and existing eligible contracts (q_i, F_i):
+  //   pre-cost signed shortfall = sgn x [Q x (B - S) - sum q_i x (F_i - S)]   (sgn = +1 receivable, -1 payable)
+  //   extra USD = (shortfall - limit) / (sgn x (F_new - S)), rounded UP to the lot, only when shortfall > limit and the
+  //   new quote reduces the stressed loss; capped by unallocated exposure and by USD deliverable by the hedge maturity.
+  // A new quote is asked for only when extra cover is needed. All results assume the USD arrives on time (timing
+  // is reported separately) and are illustrative: they apply the company's own limit, never advice.
+  // opts: { obligationId?, stressPct | stressedRate, lossLimitVnd, newQuote?: { rate, stale }, lot (1000), bufferDays (7),
+  //         deliverableUsd? (override), ignoreExisting? (the "start with no hedge" exercise) }
+  function policyCheck(d, opts) {
+    opts = opts || {};
+    var o = (d.obligations || []).filter(function (x) { return !opts.obligationId || x.id === opts.obligationId; })[0];
+    if (!o) return { ok: false, error: 'NO_OBLIGATION' };
+    var lot = opts.lot || 1000, buffer = opts.bufferDays != null ? opts.bufferDays : HEDGE_BUFFER_DAYS;
+    var sgn = o.direction === 'PAYABLE' ? -1 : 1, Q = o.usd, B = o.budgetRate;
+    var S = opts.stressedRate != null ? opts.stressedRate : stressedRate(B, opts.stressPct, o.direction);
+    var wantSide = sgn > 0 ? 'SELL' : 'BUY';
+    var contracts = opts.ignoreExisting ? [] : (d.forwards || []).filter(function (f) { return f.obligationId === o.id && f.side === wantSide; });
+    var existingUsd = sum(contracts, function (f) { return f.usd; });
+    var lossNoCover = sgn * (vnd(Q, B) - vnd(Q, S));
+    var coverGain = sum(contracts, function (f) { return sgn * (vnd(f.usd, f.rate) - vnd(f.usd, S)); });
+    var shortfall = lossNoCover - coverGain;
+    var limit = opts.lossLimitVnd;
+    var maturityDay = Math.max.apply(null, o.schedule.map(function (s) { return s.day; })) + buffer;
+    var receiptsBy = function (day) { return sum(o.schedule.filter(function (s) { return s.day <= day; }), function (s) { return s.usd; }); };
+    var deliveriesBy = function (day) { return sum(contracts.filter(function (f) { return f.valueDay <= day; }), function (f) { return f.usd; }); };
+    var deliverable = opts.deliverableUsd != null ? opts.deliverableUsd : receiptsBy(maturityDay) - deliveriesBy(maturityDay);
+    var unallocated = Math.max(0, Q - existingUsd);
+    // Timing: each existing contract against the USD scheduled to arrive by its value day.
+    var timing = [];
+    contracts.slice().sort(function (a, b) { return a.valueDay - b.valueDay; }).forEach(function (f) {
+      var gap = deliveriesBy(f.valueDay) - receiptsBy(f.valueDay);
+      if (gap > 0) timing.push({ forwardId: f.id, day: f.valueDay, dueUsd: deliveriesBy(f.valueDay), arrivingUsd: receiptsBy(f.valueDay), shortUsd: gap });
+    });
+    // Reference figure: total cover needed at the existing contract rate (all existing contracts at one rate).
+    var refRate = contracts.length && contracts.every(function (f) { return f.rate === contracts[0].rate; }) ? contracts[0].rate : (opts.newQuote && opts.newQuote.rate) || null;
+    var refBenefit = refRate != null ? roundRate(sgn * (refRate - S)) : null;
+    var requiredTotal = (refBenefit > 0 && lossNoCover > limit) ? (lossNoCover - limit) / refBenefit : (lossNoCover <= limit ? 0 : null);
+    var r = { ok: true, obligationId: o.id, direction: o.direction, exposureUsd: Q, budgetRate: B, budgetVnd: vnd(Q, B), stressedRate: S,
+      lossLimitVnd: limit, existingUsd: existingUsd, contracts: contracts.map(function (f) { return { id: f.id, usd: f.usd, rate: f.rate, valueDay: f.valueDay, bank: f.bank }; }),
+      lossNoCoverVnd: lossNoCover, coverGainVnd: coverGain, shortfallVnd: shortfall, unallocatedUsd: unallocated,
+      maturityDay: maturityDay, bufferDays: buffer, deliverableUsd: deliverable, timing: timing, lot: lot,
+      referenceRate: refRate, requiredTotalRatio: requiredTotal == null ? null : requiredTotal / Q,
+      requiredTotalUsd: requiredTotal == null ? null : Math.ceil(requiredTotal / lot - 1e-9) * lot,
+      quoteNeeded: false, additionalUsd: 0, remainingBreachVnd: 0, conditional: 'Assumes the scheduled USD arrives on time.' };
+    if (!(Q > 0)) { r.status = 'NO_EXPOSURE'; return r; }
+    if (shortfall <= limit) { r.status = 'WITHIN_LIMIT'; return r; }
+    r.quoteNeeded = true;
+    var q = opts.newQuote;
+    if (!q || q.rate == null) { r.status = 'NEED_QUOTE'; r.additionalUsd = null; r.remainingBreachVnd = shortfall - limit; return r; }
+    if (q.stale) { r.status = 'QUOTE_STALE'; r.additionalUsd = null; r.remainingBreachVnd = shortfall - limit; return r; }
+    var benefit = roundRate(sgn * (q.rate - S));
+    if (!(benefit > 0)) { r.status = 'QUOTE_INEFFECTIVE'; r.additionalUsd = null; r.remainingBreachVnd = shortfall - limit; return r; }
+    var extra = Math.ceil((shortfall - limit) / benefit / lot - 1e-9) * lot;
+    var cap = Math.min(unallocated, Math.max(0, deliverable));
+    r.newQuoteRate = q.rate; r.benefitPerUsd = benefit;
+    if (extra > cap) {
+      var capLot = Math.floor(cap / lot + 1e-9) * lot;
+      r.status = 'INFEASIBLE'; r.escalateTo = 'CFO'; r.additionalUsd = capLot; r.requestedUsd = extra;
+      r.reason = cap === unallocated && unallocated < deliverable ? 'EXCEEDS_EXPOSURE' : 'LIQUIDITY_CAP';
+      r.remainingBreachVnd = shortfall - Math.round(capLot * benefit) - limit;
+    } else {
+      r.status = 'FEASIBLE'; r.additionalUsd = extra;
+    }
+    r.shortfallAfterVnd = shortfall - Math.round(r.additionalUsd * benefit);
     return r;
   }
 
@@ -801,10 +1071,31 @@
     return out;
   }
   // Settled datasets use their settled path; an open mismatch needs a CFO choice ('A'/'B'); otherwise 'NONE'.
+  // A validated swap confirmation that covers the mismatch is a contracted cash flow: the books follow it (Path B)
+  // whatever was approved. Approval status is tracked separately (APPROVAL_UNVERIFIED), never inferred from it.
   function resolvePath(d, choice) {
     if (d.settledPath) return d.settledPath;
-    if (computeMismatches(d).length) return (choice === 'A' || choice === 'B') ? choice : null;
+    if (computeMismatches(d).length) {
+      if (allSwapsConfirmed(d)) return 'B';
+      return (choice === 'A' || choice === 'B') ? choice : null;
+    }
     return 'NONE';
+  }
+  // What is still open today: schedule lines not yet received (bank posting with ref = invoice at the receiving bank)
+  // and forwards not yet delivered (posting ref = forward id). A fully settled invoice has no open exposure.
+  function openPosition(d) {
+    var rm = receiptMatches(d), recvOpen = 0, recvDone = 0;
+    rm.forEach(function (r) { if (r.status === 'MATCHED') recvDone += r.usd; else recvOpen += r.usd - Math.min(r.usd, r.receivedUsd); });
+    var pay = sum((d.obligations || []).filter(function (o) { return o.direction === 'PAYABLE'; }), function (o) { return o.usd; });
+    var fwdOpen = 0, fwdDone = 0;
+    (d.forwards || []).forEach(function (f) {
+      var done = (d.postings || []).some(function (p) { return p.ref === f.id && p.bank === f.bank; });
+      var signed = f.side === 'SELL' ? f.usd : -f.usd;
+      if (done) fwdDone += signed; else fwdOpen += signed;
+    });
+    var net = recvOpen - pay;
+    return { openUsd: net, receivedUsd: recvDone, openHedgedUsd: fwdOpen, deliveredUsd: fwdDone,
+      openUnhedgedUsd: net - fwdOpen, coverPct: net > 0 ? fwdOpen * 100 / net : null, settled: net === 0 && fwdOpen === 0 && recvDone > 0 };
   }
   var STEP_LABELS = { budget: 'Budget', market: 'Market move', forward: 'Forward', swap: 'Swap', spread: 'Bank spread',
     fees: 'Fees', explained: 'Explained', residual: 'Residual', bankRecorded: 'Bank-recorded' };
@@ -833,19 +1124,40 @@
     var bridge = okSettle ? varianceBridge(d, okSettle) : null;
     var exceptions = detectExceptions(d, { settlement: okSettle, openingBalances: ob });
     var minDay = ladder.days.filter(function (x) { return x.balanceUsd === ladder.minBalanceUsd; })[0];
-    var outcomeKind = okSettle ? (okSettle.postingsSource === 'bank' ? 'ACTUAL' : 'PROJECTED') : null;
-    var outcome = okSettle ? (outcomeKind === 'ACTUAL' ? okSettle.bankRecordedVnd : okSettle.expectedVnd) : null;
-    var open = exceptions.filter(function (e) { return e.status !== 'RESOLVED'; }); // AWAITING_* still counts as open
+    var outcomeKind = okSettle ? okSettle.outcomeKind : null;
+    var outcome = okSettle ? okSettle.bankRecordedVnd : null; // null when PARTIAL: no final figure from incomplete data
+    var open = exceptions.filter(function (e) { return e.status !== 'RESOLVED'; }); // AWAITING_* / PLAN_APPROVED still open
     var pending = exceptions.some(function (e) { return e.status === 'AWAITING_BANK_CONFIRMATION'; });
+    // Projected position if the chosen (not yet executed) plan succeeds: plan legs added to the contracted ladder.
+    var planLegs = [];
+    if (okSettle) {
+      var swapsInLadder = (d.swapConfirmations || []).length > 0;
+      okSettle.legs.forEach(function (l) {
+        var spotDone = l.kind === 'spot' && (d.postings || []).some(function (p) { return p.ref === l.id; });
+        if ((l.kind === 'spot' && !spotDone) || (l.kind === 'swap' && !swapsInLadder)) {
+          planLegs.push({ day: l.day, usd: l.side === 'BUY' ? l.usd : -l.usd, type: 'PLAN_' + l.kind.toUpperCase(), sourceId: l.id, bank: l.bank });
+        }
+      });
+    }
+    var projectedLadder = planLegs.length ? buildLadder(d, { openingBalances: ob, extraEvents: planLegs }) : ladder;
+    var pos = openPosition(d);
+    var contractualGap = ladder.shortfalls.length ? ladder.shortfalls[0] : null;
     return {
       datasetId: d.id, asOfDay: d.asOf ? d.asOf.day : null, path: path, openingBalances: ob,
-      exposure: exposure, ladder: ladder, settlement: settlement, bridge: bridge, bridgeSteps: bridgeSteps(bridge),
+      exposure: exposure, ladder: ladder, projectedLadder: projectedLadder, planLegs: planLegs,
+      bankPositions: bankPositions(d, { openingBalances: ob }), position: pos,
+      settlement: settlement, bridge: bridge, bridgeSteps: bridgeSteps(bridge),
+      coverage: okSettle ? okSettle.coverage : null,
       exceptions: exceptions, options: maturityOptions(d, opts.bands),
       kpis: {
         netUsd: exposure.netUsd, coverPct: exposure.coverPct, residualUsd: exposure.residualUsd, budgetVnd: exposure.budgetVnd,
+        openUsd: pos.openUsd, openUnhedgedUsd: pos.openUnhedgedUsd, invoiceSettled: pos.settled,
         minBalanceUsd: ladder.minBalanceUsd, minBalanceDay: minDay ? minDay.day : null,
+        contractualGapUsd: contractualGap ? contractualGap.usd : 0, contractualGapDay: contractualGap ? contractualGap.day : null,
+        projectedMinBalanceUsd: projectedLadder.minBalanceUsd,
         openExceptions: open.length, highExceptions: open.filter(function (e) { return e.severity === 'HIGH'; }).length,
         outcomeVnd: outcome, outcomeKind: outcomeKind, pendingBankConfirmation: pending,
+        observedVnd: okSettle ? okSettle.observedVnd : null, outstandingExpectedVnd: okSettle ? okSettle.outstandingExpectedVnd : null,
         swapConfirmationMissing: exceptions.some(function (e) { return e.type === 'SWAP_POSTED_WITHOUT_CONFIRMATION'; }), varianceVnd: outcome == null ? null : outcome - exposure.budgetVnd,
         status: !path ? 'AWAITING_DECISION' : (settlement.ok ? 'OK' : settlement.error)
       }
@@ -886,6 +1198,8 @@
     tenorOk: tenorOk, deliverableUsd: deliverableUsd,
     stressedRate: stressedRate, policyInputs: policyInputs, policyCover: policyCover, POLICY_DEFAULTS: POLICY_DEFAULTS, policyDefaults: policyDefaults, maturityOptions: maturityOptions,
     settle: settle, varianceBridge: varianceBridge, validateConfirmation: validateConfirmation,
+    dataCoverage: dataCoverage, conversionSensitivity: conversionSensitivity, bankPositions: bankPositions,
+    openPosition: openPosition, policyCheck: policyCheck, allSwapsConfirmed: allSwapsConfirmed,
     openingBalancesFromDataset: openingBalancesFromDataset, resolvePath: resolvePath, bridgeSteps: bridgeSteps,
     analyse: analyse, parseNumber: parseNumber, parseVndM: parseVndM,
     sha256: sha256, canonicalJson: canonicalJson, auditAppend: auditAppend, auditVerify: auditVerify,

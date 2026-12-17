@@ -564,3 +564,26 @@ phase only you may take screenshots with headless Edge … STOP with the list of
 - Result: 145 passed, 0 failed, 145 total (before: 145/145).
 
 **What I changed:** ____
+
+## fix2.0 – Master implementation prompt (2026-12-17)
+
+**Prompt (short quote):** "FXSHIELD | MASTER IMPLEMENTATION PROMPT" with the Final Report PDF – financial controls
+(approval integrity, partial data, approval ≠ execution, signs/timing/reserve/locale/weekends), redesign in the report
+palette, EN | VI, help popovers, contextual assistant, simulated quote comparison, import/bank/settlement/case features,
+browser check, bilingual README, change/test log, report alignment notes. "Do not commit or push."
+
+**What Claude produced:**
+- New pure modules js/workflow.js (approval state machine), js/quotes.js (simulated quotes), js/i18n.js (EN/VI).
+- js/engine.js: per-bank coverage and PARTIAL outcome, duplicate postings counted once, reserve, per-bank positions,
+  policy check with existing contracts, sensitivity, weekend labels. js/import.js: AMBIGUOUS_NUMBER_FORMAT.
+  js/openapi.js: approval reference in the bank hand-off. js/chat.js: case-based answers, VI for core intents, per-screen chips.
+- js/ui.js, index.html, css/style.css rewritten for 8 screens in the report palette; bank-portal.html bilingual with
+  the client approval reference.
+- tests/run.js 145 → 175 tests (failing test first for each bug; changed expectations carry written reasons);
+  tests/chat-heldout-3.js (frozen before first run).
+- Headless Chrome/Edge check on file:// (two bugs found and fixed: BUG-021 local time label, BUG-022 role selector).
+- README.md (EN + VI, 4-minute walkthrough), CLAUDE.md rules updated, docs/build-log.md BUG-009–022,
+  docs/report-facts.md fix2.0 facts, docs/report-alignment.md.
+- Result: 175 passed, 0 failed, 175 total (before: 145/145).
+
+**What I changed:** I asked for the simulation notice to show only in the selected language instead of both at once, and for the help button next to "Stress level" to sit on the same line as its label. Both were fixed test-first (R24 added, R18 changed with the reason recorded), 176/176 pass.

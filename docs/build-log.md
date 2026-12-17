@@ -113,6 +113,119 @@ Bug reports use this format: symptom, how found, root cause, fix, regression tes
   A follow-up without such an entity ("why?"), or after a concept with no related data intent, stays on the concept.
 - **Regression test:** CH24.
 
+## fix2.0 (2026-12-17) – master implementation prompt
+
+Baseline before any fix2.0 change: `node tests/run.js` → 145 passed, 0 failed, 145 total; held-out set 2 13/19.
+After fix2.0: **175 passed, 0 failed, 175 total**. Each bug below got a failing test first, then the fix.
+Old expectations that encoded a defect were changed only with a "CHANGED (fix2.0 …)" comment and a stronger assertion
+(K02, B02, B03, OA11, OA15, CH05–CH08, CH23, R11, R15). Old UI tests R01–R10, R12, R13, R15, R16 were replaced
+because the screens they addressed were redesigned; the block comment above the new R tests lists what each covers.
+
+### BUG-009 – Approval could be bypassed by role switch or stale status
+- Symptom (brief §2A, confirmed with failing tests WF01–WF03 before the fix): actions were not re-checked for role and
+  status at the moment of the action, and an approval was not bound to the terms it approved.
+- How found: fix2.0 brief §2A; reproduced by tests written first.
+- Root cause: status and role rules lived in ui.js render code, not in a shared function.
+- Fix: js/workflow.js state machine (prepare/submit/approve/return, terms hash, approval reference
+  APR-<obl>-D<day>-v<ver>-<hash8>); every handler re-checks through it and refusals are audited (ACTION_REFUSED).
+- Regression: WF01–WF03, R02, R07, R20.
+
+### BUG-010 – Approval treated as execution
+- Symptom (brief §2C): an approved plan was treated as if it had been executed (old K02/B02 expected the approved
+  path to resolve the exceptions).
+- Root cause: settlement and exception status used the CFO choice as if it were a posted trade.
+- Fix: PLAN_APPROVED / AWAITING_BANK_CONFIRMATION stay open; only bank evidence resolves; settlement PROJECTED until data.
+- Regression: K02, B02, WF04, R23 (expectations changed with reasons).
+
+### BUG-011 – Partial bank data shown as a final result
+- Symptom (brief §2B): with only SIM-BANK-A data the settlement reported a result as if complete.
+- Root cause: settlement used postings as soon as any existed; no per-bank coverage.
+- Fix: engine `dataCoverage` (RECEIVED / NOT_YET_DUE / STALE / NOT_RECEIVED / REVOKED / EXPIRED); outcome PARTIAL with
+  observed VND 1,542.4m and VND 1,007.0m outstanding, "1 of 2 expected banks received"; result withheld everywhere.
+- Regression: PD01–PD05, R17.
+
+### BUG-012 – Inter-bank USD transfer assumed
+- Symptom (brief §2D): the Path B far leg at SIM-BANK-A was covered by USD received at SIM-BANK-B on Day 75 without
+  any transfer (old B03 did not check it).
+- Fix: per-bank positions; INTERBANK_TRANSFER_REQUIRED flagged, not assumed.
+- Regression: B03 (changed with reason), BP01.
+
+### BUG-013 – Duplicate posting double counted
+- Symptom: the same posting in a statement and a feed counted twice (VND 3,557.4m).
+- Fix: first posting counts, the rest are held out of totals and flagged DUPLICATE_POSTING; result 2,549.4m.
+- Regression: PD03.
+
+### BUG-014 – USD held in reserve was converted anyway
+- Fix: reserved USD (`reservedUsd: [{day, usd}]`) is not converted; same-day conversion assumption labelled.
+- Regression: RS01.
+
+### BUG-015 – "100.000" silently read as 100.0
+- Fix: single-group dotted numbers in amount fields are AMBIGUOUS_NUMBER_FORMAT until the user confirms the format.
+- Regression: IM01.
+
+### BUG-016 – Quote typo accepted (2535 instead of 25,350)
+- Fix: plausibility band 20,000–35,000 → RATE_IMPLAUSIBLE; quote snapshot keys include price type (LISTED vs FIRM).
+- Regression: Q02, R21.
+
+### BUG-017 – Unsolicited confirmation recorded as approved
+- Fix: classification VERIFIED / UNVERIFIED / CONFLICT against the approval reference; unverified ones say
+  "internal approval unverified" and need a CFO post-review ("Reviewed after execution (not a prior approval)").
+- Regression: OA15 (changed with reason), WF05, R08.
+
+### BUG-018 – Weekend value dates not visible
+- Fix: dates show the weekday; weekend days marked; no holiday calendar implied.
+- Regression: WK01.
+
+### BUG-019 – Policy check ignored existing contracts; "additional 0" shown while a quote was still needed
+- Fix: policy check with existing contracts (REF-DELAY: shortfall 31,888,000 ≤ 40m → within limit, additional 0);
+  NEED_QUOTE / QUOTE_STALE / QUOTE_INEFFECTIVE give additional cover = null ("–"), not 0.
+- Regression: PC01–PC03.
+
+### BUG-020 – `dataCoverage` crashed with no posting checks
+- How found: while writing the PD tests. Fix: `checks` defaults to []. Regression: PD01–PD04 (coverage paths).
+
+### BUG-021 – Approval time read as a time on the simulated day (found in the fix2.0 browser check)
+- Symptom: "CFO cfo-01 · Day 45 · Sat 15 Aug 2026 03:00" – 03:00 was the computer's clock, the date was simulated.
+- How found: headless Chrome run of the approval workflow (screenshot/text).
+- Fix: one helper `whenTxt` renders "Day 45 · Sat 15 Aug 2026 · 03:00 local" on tracks, history and notes.
+- Regression: R15 (assertion tightened to require "local").
+
+### BUG-022 – Role selector white on white (found in the fix2.0 browser check)
+- Symptom: the role select in the navigation rail looked empty. Root cause: `.ctl select` set a white background while
+  `.role-ctl select` set white text. Fix: rail-scoped rule `.sidebar .role-ctl select`. Regression: none (CSS only;
+  verified by screenshot).
+
+### BUG-023 – Simulation banner showed both languages at once (reported by the student, 2026-12-17)
+- Symptom: the red banner always showed the English and the Vietnamese notice together, whatever EN | VI was chosen.
+- How found: student review in the browser.
+- Root cause: ui.js filled `banner-en` and `banner-vi` with fixed EN and VI text (the brief asked for a bilingual notice).
+- Fix: one notice in the chosen language (`banner-en` gets the current-language text and `lang`; `banner-vi` is empty and hidden).
+  The toggle switches it; the notice itself is still on every screen.
+- Regression: R24 (both states); R18 assertion changed with a written reason.
+
+### BUG-024 – "i" help button on its own row above the Stress level select (reported by the student, 2026-12-17)
+- Symptom: in Exposure & hedge policy → policy check, the "i" sat on a separate line between "Stress level" and the select.
+- How found: student review in the browser (screenshot).
+- Root cause: `.field` is a vertical flex column, so the label text, the help button and the select each became a row.
+- Fix: label text and help button wrapped in `<span class="field-label">` (inline-flex row).
+- Regression: R24 (markup); headless Chrome check: label top 319 px, "i" top 321 px – same line.
+
+Language, help and sensitivity features added (not bugs): N01, N02, R18 (EN | VI), R19 (help popovers: aria-expanded,
+Escape, outside click), SN01, R22 (sensitivity and crossing 25,340).
+
+### fix2.0 browser check (2026-12-17, scripted headless, file://)
+Evidence type: automated headless browser via the DevTools protocol (scratch driver outside the project). Not a manual
+check, and separate from `node tests/run.js`.
+- Chrome 1366×768 and Edge 1440×900: all 8 screens in EN and VI rendered with the expected heading; no console errors or
+  uncaught exceptions; no horizontal overflow; help popover opens and closes with Escape; chat drawer opens.
+- Zipped and unzipped copy in a path with a space ("un zipped"): index.html and bank-portal.html load, banner present.
+- Chrome workflow (REF-DELAY): prepare Path B → 5 evidence items → submit → CFO approve → "Approved ·
+  APR-INV-001-D60-v1-…"; settlement "Projected … VND 2,549.4m" (0 of 2 banks); bank request → pop-up blocked in headless
+  mode → fallback notice rendered; connect SIM-BANK-A → "1 of 2 expected …"; connect SIM-BANK-B → banks recorded
+  VND 2,549.4m with "1 item(s) need review" (no confirmation was recorded because the pop-up was blocked).
+- Not verified in a browser: the pop-up round trip with a real user gesture, the .json download/import route, printing,
+  screen readers, widths below 1100 px (rail collapses to icons by CSS, not checked), Firefox/Safari.
+
 ## Chatbot held-out set 1 (retired, record only)
 
 Written by the student in the Phase 5b review and run once against chatbot v1, then against v2. It became "seen"
@@ -164,6 +277,10 @@ Note: Test 3 was run before the Phase 4 review replaced the paste box with "Down
 import on screen 2. The download-and-import fallback is covered by tests R08 and R11 (stub DOM only).
 
 ## Known limitations
+
+> fix2.0 note: two entries below are superseded – "Single-group numbers like "100.000" are ambiguous" (now flagged as
+> AMBIGUOUS_NUMBER_FORMAT, BUG-015) and "Connecting only one bank gives a partial view" (now PARTIAL with the result
+> withheld, BUG-011). They are kept as history. New limitations are listed in README.md section 6.
 
 - **Chatbot guardrails are rule lists (Phase 5b review).** "Ask FXShield" checks advice questions (whether or how
   much to hedge, cheaper bank, rate forecasts, which path) with fixed patterns in English and Vietnamese. A creative

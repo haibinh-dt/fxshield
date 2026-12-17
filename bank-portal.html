@@ -37,13 +37,15 @@
     .err { color: #b3001b; font-size: 13px; margin-top: 8px; }
     .ok { color: #1d6b3a; font-weight: 700; }
     textarea { width: 100%; font-family: Consolas, "Courier New", monospace; font-size: 12px; border: 1px solid #b8c0cc; padding: 8px; background: #f6f8fb; }
+    .warn { margin: 0 0 12px; padding: 10px 14px; background: #fff4e0; border-left: 4px solid #b3001b; font-size: 14px; }
     .status { margin-top: 12px; padding: 11px 14px; line-height: 1.45; background: #f6f8fb; border-left: 4px solid #c9a227; font-size: 14px; }
     footer { text-align: center; font-size: 12px; color: #5b6577; padding: 8px 20px 28px; }
   </style>
 </head>
 <body>
   <div class="sim-banner" role="note">SIMULATED BANK PLATFORM – not a real bank, not a real trade
-    <small>Synthetic data – decision support only – no trading, payments or advice (FINA3100 prototype)</small></div>
+    <small>Synthetic data – decision support only – no trading, payments or advice (FINA3100 prototype)</small>
+    <small lang="vi">NỀN TẢNG NGÂN HÀNG MÔ PHỎNG – không phải ngân hàng thật, không phải giao dịch thật · Dữ liệu mô phỏng</small></div>
   <header>
     <div class="crest" aria-hidden="true">SB</div>
     <div><h1 id="bank-name">SIM-BANK Global Markets</h1><div class="sub">Corporate dealing – simulated</div></div>
@@ -62,66 +64,92 @@
     var signedIn = false, conf = null, sendStatus = '', fileStatus = '';
     var hasQuery = String(window.location.search || '').replace(/^\?/, '').length > 0;
     var deal = null;
-
+    var lang = hand.ok && hand.payload.lang === 'vi' ? 'vi' : 'en';
+    // The platform's own short string table (EN | VI). Record ids, codes and numbers are not translated.
+    var S = {
+      noHand: ['No hand-off request – open this platform from FXShield', 'Chưa có yêu cầu – hãy mở nền tảng này từ FXShield'],
+      noHandText: ['This simulated platform only shows a deal request sent by FXShield after the CFO has approved a term-change swap and the treasury accountant sends it.', 'Nền tảng mô phỏng này chỉ hiển thị yêu cầu giao dịch do FXShield gửi sau khi CFO duyệt hoán đổi đổi kỳ hạn và kế toán ngân quỹ gửi đi.'],
+      unreadable: ['Deal request not readable', 'Không đọc được yêu cầu giao dịch'], unreadableText: ['This page expects a deal request from FXShield in the address.', 'Trang này cần yêu cầu giao dịch từ FXShield trong địa chỉ.'],
+      received: ['Deal request received from FXShield', 'Đã nhận yêu cầu giao dịch từ FXShield'], client: ['Client', 'Khách hàng'], product: ['Product', 'Sản phẩm'],
+      productText: ['FX swap – term change (buy USD near, sell USD far)', 'Hoán đổi ngoại tệ – đổi kỳ hạn (mua USD vế gần, bán USD vế xa)'],
+      invoice: ['For invoice', 'Cho hóa đơn'], amount: ['Requested amount', 'Số tiền đề nghị'], near: ['Near leg', 'Vế gần'], far: ['Far leg', 'Vế xa'], trade: ['Trade date', 'Ngày giao dịch'],
+      approval: ['Client approval reference', 'Mã phê duyệt của khách hàng'],
+      noRef: ['No client approval reference in this request. A real bank would check the client\'s mandate; FXShield will record any confirmation as "internal approval unverified".', 'Yêu cầu này không có mã phê duyệt của khách hàng. Ngân hàng thật sẽ kiểm tra ủy quyền; FXShield sẽ ghi nhận mọi xác nhận là "chưa xác minh phê duyệt nội bộ".'],
+      signIn: ['Sign in', 'Đăng nhập'], signInText: ['This simulation has no sign-in fields and asks for no credentials.', 'Bản mô phỏng không có ô đăng nhập và không hỏi thông tin đăng nhập.'],
+      signAs: ['Sign in as {e} authorised user (simulated – the real bank would use its own login and OTP)', 'Đăng nhập là người dùng được ủy quyền của {e} (mô phỏng – ngân hàng thật dùng đăng nhập và OTP riêng)'],
+      ticket: ['Deal ticket', 'Phiếu giao dịch'], signedAs: ['Signed in as {e} treasury user (simulated)', 'Đã đăng nhập là người dùng ngân quỹ của {e} (mô phỏng)'],
+      fAmount: ['Amount (USD)', 'Số tiền (USD)'], fNear: ['Near leg day', 'Ngày vế gần'], fFar: ['Far leg day', 'Ngày vế xa'],
+      limits: ['Limits: USD {a}–{b} in steps of {s}; near leg from Day {n}, far leg after the near leg up to Day {f}.', 'Giới hạn: {a}–{b} USD, bước {s}; vế gần từ Ngày {n}, vế xa sau vế gần đến Ngày {f}.'],
+      buy: ['Near leg – you buy USD {u}', 'Vế gần – bạn mua {u} USD'], sell: ['Far leg – you sell USD {u}', 'Vế xa – bạn bán {u} USD'],
+      indicative: ['Indicative VND per USD from the synthetic SIM-BANK curve. Not a real quote.', 'Tỷ giá VND/USD tham khảo từ đường cong mô phỏng của SIM-BANK. Không phải báo giá thật.'],
+      confirm: ['Confirm deal (simulated)', 'Xác nhận giao dịch (mô phỏng)'], confTitle: ['Confirmation {id}', 'Xác nhận {id}'],
+      confText: ['Synthetic confirmation (simulated: true), dealer ref {r}, signed by {s}. Client approval reference echoed: {c}.', 'Xác nhận mô phỏng (simulated: true), mã giao dịch viên {r}, ký bởi {s}. Mã phê duyệt của khách hàng: {c}.'],
+      sendAgain: ['Send to FXShield again', 'Gửi lại cho FXShield'], download: ['Download confirmation (.json)', 'Tải xác nhận (.json)'],
+      sent: ['Sent to FXShield (stands in for the bank sending the confirmation by API). Switch back to the FXShield window: it validates the confirmation against the approval before recording it.', 'Đã gửi cho FXShield (thay cho việc ngân hàng gửi xác nhận qua API). Quay lại cửa sổ FXShield: hệ thống kiểm tra xác nhận với phê duyệt trước khi ghi nhận.'],
+      notReachable: ['FXShield window not reachable (this page was opened from a link, or FXShield was closed). ', 'Không kết nối được cửa sổ FXShield (trang mở từ liên kết, hoặc FXShield đã đóng). '],
+      blocked: ['The browser blocked sending to FXShield ({m}). ', 'Trình duyệt chặn gửi sang FXShield ({m}). '],
+      fallback: ['Click "Download confirmation (.json)"; in FXShield the Treasury accountant imports the file on the Import screen → Forward confirmations (Choose file…).', 'Bấm "Tải xác nhận (.json)"; trong FXShield, kế toán ngân quỹ nhập tệp ở màn hình Nhập dữ liệu → Xác nhận hợp đồng kỳ hạn (Chọn tệp…).'],
+      downloaded: ['Downloaded {f}. In FXShield (Treasury accountant): Import → Forward confirmations → Choose file… and select it.', 'Đã tải {f}. Trong FXShield (kế toán ngân quỹ): Nhập dữ liệu → Xác nhận hợp đồng kỳ hạn → Chọn tệp… và chọn tệp này.']
+    };
+    function t(k, p) { var s = S[k][lang === 'vi' ? 1 : 0]; if (p) s = s.replace(/\{(\w+)\}/g, function (m, x) { return p[x] == null ? m : p[x]; }); return s; }
     function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
-    function num(n, dp) { var p = Number(n).toFixed(dp).split('.'); p[0] = p[0].replace(/\B(?=(\d{3})+(?!\d))/g, ','); return p.join('.'); }
-    function dayLabel(d) { return 'Day ' + d + ' (' + D.dayDate(d) + ')'; }
-    function nowHm() { var t = new Date(); return ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2); }
+    function num(n, dp) {
+      var p = Number(n).toFixed(dp).split('.'), th = lang === 'vi' ? '.' : ',', de = lang === 'vi' ? ',' : '.';
+      p[0] = p[0].replace(/\B(?=(\d{3})+(?!\d))/g, th); return p.join(de);
+    }
+    function dayLabel(d) { return (lang === 'vi' ? 'Ngày ' : 'Day ') + d + ' (' + D.dayDate(d) + ')'; }
+    function nowHm() { var x = new Date(); return ('0' + x.getHours()).slice(-2) + ':' + ('0' + x.getMinutes()).slice(-2); }
 
     if (hand.ok) {
-      var p = hand.payload;
-      document.getElementById('bank-name').textContent = p.bank + ' Global Markets';
-      deal = { usd: p.usd, nearDay: p.nearDay, farDay: p.farDay };
+      var p0 = hand.payload;
+      document.getElementById('bank-name').textContent = p0.bank + ' Global Markets';
+      if (document.documentElement) document.documentElement.lang = lang;
+      deal = { usd: p0.usd, nearDay: p0.nearDay, farDay: p0.farDay };
     }
 
     function render() {
-      if (!hasQuery) {
-        app.innerHTML = '<div class="panel"><h2>No hand-off request – open this platform from FXShield</h2>' +
-          '<p>This simulated platform only shows a deal request sent by FXShield (for example the CFO choosing Path B, or the accountant\'s ' +
-          '"Request term-change swap on SIM-BANK platform" button on a liquidity shortfall).</p></div>';
-        return;
-      }
+      if (!hasQuery) { app.innerHTML = '<div class="panel"><h2>' + esc(t('noHand')) + '</h2><p>' + esc(t('noHandText')) + '</p></div>'; return; }
       if (!hand.ok) {
-        app.innerHTML = '<div class="panel"><h2>Deal request not readable</h2><p>This page expects a deal request from FXShield in the address.</p>' +
+        app.innerHTML = '<div class="panel"><h2>' + esc(t('unreadable')) + '</h2><p>' + esc(t('unreadableText')) + '</p>' +
           '<ul>' + hand.errors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
         return;
       }
       var p = hand.payload;
-      var html = '<div class="panel"><h2>Deal request received from FXShield</h2><dl>' +
-        '<dt>Client</dt><dd>' + esc(p.entity) + '</dd>' +
-        '<dt>Product</dt><dd>' + 'FX swap – term change (buy USD near, sell USD far)' + '</dd>' +
-        '<dt>For invoice</dt><dd>' + esc(p.obligationId) + '</dd>' +
-        '<dt>Requested amount</dt><dd>USD ' + num(p.usd, 0) + '</dd>' +
-        '<dt>Near leg</dt><dd>' + dayLabel(p.nearDay) + '</dd>' +
-        '<dt>Far leg</dt><dd>' + dayLabel(p.farDay) + '</dd>' +
-        '<dt>Trade date</dt><dd>' + dayLabel(p.day) + '</dd></dl></div>';
+      var html = '<div class="panel"><h2>' + esc(t('received')) + '</h2>' + (p.approvalRef ? '' : '<div class="warn">' + esc(t('noRef')) + '</div>') + '<dl>' +
+        '<dt>' + esc(t('client')) + '</dt><dd>' + esc(p.entity) + '</dd>' +
+        '<dt>' + esc(t('product')) + '</dt><dd>' + esc(t('productText')) + '</dd>' +
+        '<dt>' + esc(t('invoice')) + '</dt><dd>' + esc(p.obligationId) + '</dd>' +
+        '<dt>' + esc(t('amount')) + '</dt><dd>' + (lang === 'vi' ? num(p.usd, 0) + ' USD' : 'USD ' + num(p.usd, 0)) + '</dd>' +
+        '<dt>' + esc(t('near')) + '</dt><dd>' + esc(dayLabel(p.nearDay)) + '</dd>' +
+        '<dt>' + esc(t('far')) + '</dt><dd>' + esc(dayLabel(p.farDay)) + '</dd>' +
+        '<dt>' + esc(t('trade')) + '</dt><dd>' + esc(dayLabel(p.day)) + '</dd>' +
+        '<dt>' + esc(t('approval')) + '</dt><dd>' + esc(p.approvalRef ? p.approvalRef + (p.version ? ' (v' + p.version + ')' : '') : '–') + '</dd></dl></div>';
       if (!signedIn) {
-        html += '<div class="panel"><h2>Sign in</h2><p>This simulation has no sign-in fields and asks for no credentials.</p>' +
-          '<div class="row"><button type="button" class="gold" data-act="sign-in">Sign in as ' + esc(p.entity) + ' authorised user (simulated – the real bank would use its own login and OTP)</button></div></div>';
+        html += '<div class="panel"><h2>' + esc(t('signIn')) + '</h2><p>' + esc(t('signInText')) + '</p>' +
+          '<div class="row"><button type="button" class="gold" data-act="sign-in">' + esc(t('signAs', { e: p.entity })) + '</button></div></div>';
         app.innerHTML = html; return;
       }
       var L = OA.portalLimits(p), errs = OA.checkDeal(p, deal);
-      html += '<div class="panel"><h2>Deal ticket</h2><div class="ok">Signed in as ' + esc(p.entity) + ' treasury user (simulated)</div>' +
+      html += '<div class="panel"><h2>' + esc(t('ticket')) + '</h2><div class="ok">' + esc(t('signedAs', { e: p.entity })) + '</div>' +
         '<div class="row">' +
-          '<label class="f">Amount (USD)<input type="number" data-f="usd" min="' + L.usdMin + '" max="' + L.usdMax + '" step="' + L.usdStep + '" value="' + esc(deal.usd) + '"' + (conf ? ' disabled' : '') + '></label>' +
-          '<label class="f">Near leg day<input type="number" data-f="nearDay" min="' + L.nearMin + '" value="' + esc(deal.nearDay) + '"' + (conf ? ' disabled' : '') + '></label>' +
-          '<label class="f">Far leg day<input type="number" data-f="farDay" min="' + L.farMin + '" max="' + L.farMax + '" value="' + esc(deal.farDay) + '"' + (conf ? ' disabled' : '') + '></label>' +
-        '</div><div class="hint">Limits: USD ' + num(L.usdMin, 0) + '–' + num(L.usdMax, 0) + ' in steps of ' + num(L.usdStep, 0) + '; ' +
-          'near leg from Day ' + L.nearMin + ', far leg after the near leg up to Day ' + L.farMax + '.</div>';
+          '<label class="f">' + esc(t('fAmount')) + '<input type="number" data-f="usd" min="' + L.usdMin + '" max="' + L.usdMax + '" step="' + L.usdStep + '" value="' + esc(deal.usd) + '"' + (conf ? ' disabled' : '') + '></label>' +
+          '<label class="f">' + esc(t('fNear')) + '<input type="number" data-f="nearDay" min="' + L.nearMin + '" value="' + esc(deal.nearDay) + '"' + (conf ? ' disabled' : '') + '></label>' +
+          '<label class="f">' + esc(t('fFar')) + '<input type="number" data-f="farDay" min="' + L.farMin + '" max="' + L.farMax + '" value="' + esc(deal.farDay) + '"' + (conf ? ' disabled' : '') + '></label>' +
+        '</div><div class="hint">' + esc(t('limits', { a: num(L.usdMin, 0), b: num(L.usdMax, 0), s: num(L.usdStep, 0), n: L.nearMin, f: L.farMax })) + '</div>';
       if (errs.length) html += '<div class="err">' + errs.map(esc).join('<br>') + '</div>';
       else {
         html += '<div class="quote">' +
-          '<div class="leg"><div class="k">Near leg – you buy USD ' + num(deal.usd, 0) + '</div><div class="v">' + num(OA.indicativeRate(deal.nearDay), 1) + '</div><div class="hint">' + esc(dayLabel(deal.nearDay)) + '</div></div>' +
-            '<div class="leg"><div class="k">Far leg – you sell USD ' + num(deal.usd, 0) + '</div><div class="v">' + num(OA.indicativeRate(deal.farDay), 1) + '</div><div class="hint">' + esc(dayLabel(deal.farDay)) + '</div></div>' +
-          '</div><div class="hint">Indicative VND per USD from the synthetic SIM-BANK curve. Not a real quote.</div>';
+          '<div class="leg"><div class="k">' + esc(t('buy', { u: num(deal.usd, 0) })) + '</div><div class="v">' + num(OA.indicativeRate(deal.nearDay), 1) + '</div><div class="hint">' + esc(dayLabel(deal.nearDay)) + '</div></div>' +
+            '<div class="leg"><div class="k">' + esc(t('sell', { u: num(deal.usd, 0) })) + '</div><div class="v">' + num(OA.indicativeRate(deal.farDay), 1) + '</div><div class="hint">' + esc(dayLabel(deal.farDay)) + '</div></div>' +
+          '</div><div class="hint">' + esc(t('indicative')) + '</div>';
       }
-      if (!conf) html += '<div class="row"><button type="button" class="gold" data-act="confirm"' + (errs.length ? ' disabled' : '') + '>Confirm deal (simulated)</button></div>';
+      if (!conf) html += '<div class="row"><button type="button" class="gold" data-act="confirm"' + (errs.length ? ' disabled' : '') + '>' + esc(t('confirm')) + '</button></div>';
       html += '</div>';
       if (conf) {
-        html += '<div class="panel"><h2>Confirmation ' + esc(conf.id) + '</h2>' +
-          '<p>Synthetic confirmation (<b>simulated: true</b>), dealer ref <b>' + esc(conf.dealerRef) + '</b>, signed by <b>' + esc(conf.authorisedSignatory) + '</b>.</p>' +
+        html += '<div class="panel"><h2>' + esc(t('confTitle', { id: conf.id })) + '</h2>' +
+          '<p>' + esc(t('confText', { r: conf.dealerRef, s: conf.authorisedSignatory, c: conf.clientRef || '–' })) + '</p>' +
           '<textarea id="conf-json" rows="12" readonly>' + esc(JSON.stringify(conf, null, 2)) + '</textarea>' +
-          '<div class="row"><button type="button" data-act="send">Send to FXShield again</button><button type="button" class="plain" data-act="download">Download confirmation (.json)</button></div>' +
+          '<div class="row"><button type="button" data-act="send">' + esc(t('sendAgain')) + '</button><button type="button" class="plain" data-act="download">' + esc(t('download')) + '</button></div>' +
           (sendStatus ? '<div class="status">' + esc(sendStatus) + '</div>' : '') +
           (fileStatus ? '<div class="status">' + esc(fileStatus) + '</div>' : '') + '</div>';
       }
@@ -131,23 +159,22 @@
     function sendToFxShield() {
       try {
         if (window.opener && !window.opener.closed) {
-          window.opener.postMessage(conf, '*'); // file:// pages have origin "null"; FXShield checks the sender window and validates the payload
-          sendStatus = 'Sent to FXShield (stands in for the bank sending the confirmation by API). Switch back to the FXShield window: it validates the confirmation before recording it.';
+          window.opener.postMessage(conf, '*'); // file:// pages have origin "null"; FXShield checks the sender window, validates the payload and the approval
+          sendStatus = t('sent');
         } else {
-          sendStatus = 'FXShield window not reachable (this page was opened from a link, or FXShield was closed). ' + FALLBACK;
+          sendStatus = t('notReachable') + t('fallback');
         }
       } catch (e) {
-        sendStatus = 'The browser blocked sending to FXShield (' + e.message + '). ' + FALLBACK;
+        sendStatus = t('blocked', { m: e.message }) + t('fallback');
       }
     }
-    var FALLBACK = 'Click "Download confirmation (.json)"; in FXShield the Treasury accountant imports the file on the Import & mapping screen → Forward confirmations (Choose file…).';
     function downloadJson() {
       var blob = new Blob([JSON.stringify(conf, null, 2)], { type: 'application/json' });
       var url = URL.createObjectURL(blob);
       var a = document.createElement('a'); a.href = url; a.download = conf.id + '.json';
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-      fileStatus = 'Downloaded ' + conf.id + '.json. In FXShield (Treasury accountant): 2 Import & mapping → Forward confirmations → Choose file… and select it.';
+      fileStatus = t('downloaded', { f: conf.id + '.json' });
     }
 
     app.addEventListener('click', function (ev) {

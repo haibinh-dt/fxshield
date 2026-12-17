@@ -248,11 +248,15 @@
     if (!mism.length) return null;
     var m = mism[0];
     return { entity: d.entity, obligationId: m.obligationId, product: 'TERM_CHANGE_SWAP', bank: m.bank, usd: m.usd,
-      nearDay: m.day, farDay: m.newReceiptDay, day: d.asOf.day };
+      nearDay: m.day, farDay: m.newReceiptDay, day: d.asOf.day,
+      approvalRef: opts.approvalRef || null, version: opts.version || null, lang: opts.lang === 'vi' ? 'vi' : 'en' };
   }
   function buildHandoffUrl(p) {
     var q = [['entity', p.entity], ['obligation', p.obligationId], ['product', p.product], ['bank', p.bank], ['usd', p.usd]];
     q.push(['near', p.nearDay], ['far', p.farDay], ['day', p.day]);
+    if (p.approvalRef) q.push(['ref', p.approvalRef]);
+    if (p.version) q.push(['v', p.version]);
+    if (p.lang) q.push(['lang', p.lang]);
     return PORTAL_PAGE + '?' + q.map(function (kv) { return kv[0] + '=' + encodeURIComponent(kv[1]); }).join('&');
   }
   function parseHandoff(query) {
@@ -273,8 +277,10 @@
     if (Data().BANKS.indexOf(q.bank) < 0) errors.push('bank must be SIM-BANK-A or SIM-BANK-B.');
     var usd = int('usd', true);
     if (usd != null && usd <= 0) errors.push('usd must be positive.');
+    if (q.ref != null && q.ref !== '' && !/^APR-[A-Za-z0-9-]+$/.test(q.ref)) errors.push('ref is not an approval reference.');
     var p = { entity: q.entity, obligationId: q.obligation, product: q.product, bank: q.bank, usd: usd,
-      nearDay: int('near', true), farDay: int('far', true), day: int('day', true) };
+      nearDay: int('near', true), farDay: int('far', true), day: int('day', true),
+      approvalRef: q.ref || null, version: int('v', false), lang: q.lang === 'vi' ? 'vi' : 'en' };
     return errors.length ? { ok: false, errors: errors } : { ok: true, payload: p };
   }
 
@@ -304,7 +310,8 @@
       dealerRef: code + '-DLR-D' + p.day + '-' + deal.nearDay + '-' + deal.farDay + '-' + deal.usd,
       entity: p.entity, bank: p.bank, obligationId: p.obligationId, usd: deal.usd, tradeDay: p.day,
       nearDay: deal.nearDay, farDay: deal.farDay, nearSide: 'BUY', farSide: 'SELL',
-      nearRate: indicativeRate(deal.nearDay), farRate: indicativeRate(deal.farDay), authorisedSignatory: sig, confirmedAt: timestamp || null };
+      nearRate: indicativeRate(deal.nearDay), farRate: indicativeRate(deal.farDay), authorisedSignatory: sig, confirmedAt: timestamp || null,
+      clientRef: p.approvalRef || null };
   }
 
   // ---------------------------------------------------------------- confirmation coming back
@@ -329,31 +336,33 @@
     for (k in spec) {
       if (typeof obj[k] !== spec[k]) bad.push(k + ' (' + spec[k] + ')'); else out[k] = obj[k];
     }
-    ['nearSide', 'farSide', 'confirmedAt'].forEach(function (f) { if (typeof obj[f] === 'string') out[f] = obj[f]; });
+    ['nearSide', 'farSide', 'confirmedAt', 'clientRef'].forEach(function (f) { if (typeof obj[f] === 'string') out[f] = obj[f]; });
     if (bad.length) return { ok: false, error: 'Confirmation is missing or has wrong types for: ' + bad.join(', ') + '.' };
     return { ok: true, confirmation: out };
   }
 
-  // Validate (FXEngine.validateConfirmation) and record a term-change swap: closes the mismatch when it matches it; a CFO
-  // choice of Path A conflicts. Returns a NEW dataset; never mutates the input.
+  // Validate (FXEngine.validateConfirmation) and record a term-change swap. A valid bank confirmation is a contract and is
+  // recorded even when no internal approval matches it: opts.approval ('VERIFIED' | 'UNVERIFIED' | 'CONFLICT', from
+  // FXWorkflow.classifyConfirmation) is stored with it and never sets or changes a decision. Settled datasets refuse.
+  // Returns a NEW dataset; never mutates the input.
   function applyConfirmation(d, conf, opts) {
     opts = opts || {};
     var E = Eng();
     var v = E.validateConfirmation(conf, d, { purpose: 'term_change' });
     if (!v.valid) return { ok: false, error: 'INVALID', validation: v };
-    if ((opts.choice === 'A' || d.settledPath === 'A')) {
-      return { ok: false, error: 'PATH_CONFLICT', validation: v,
-        message: 'The CFO chose Path A (spot cover). A swap confirmation conflicts with that decision; review it with the CFO before recording.' };
+    if (d.settledPath) {
+      return { ok: false, error: 'ALREADY_SETTLED', validation: v, message: 'This invoice is already settled (Path ' + d.settledPath + '); the confirmation is not recorded.' };
     }
-    var data = clone(d), relink = null, choice = opts.choice || null;
+    var data = clone(d), relink = null;
+    var approval = opts.approval || 'UNVERIFIED';
     data.swapConfirmations = (data.swapConfirmations || []).concat([{ id: conf.id, product: conf.product, simulated: true,
       dealerRef: conf.dealerRef, entity: conf.entity, bank: conf.bank, obligationId: conf.obligationId, usd: conf.usd,
       tradeDay: conf.tradeDay, nearDay: conf.nearDay, farDay: conf.farDay, nearRate: conf.nearRate, farRate: conf.farRate,
-      authorisedSignatory: conf.authorisedSignatory, confirmedAt: conf.confirmedAt || null, source: 'SIM-BANK platform (simulated)' }]);
+      authorisedSignatory: conf.authorisedSignatory, confirmedAt: conf.confirmedAt || null, source: 'SIM-BANK platform (simulated)',
+      clientRef: conf.clientRef || null, approval: approval, approvalNote: opts.approvalNote || null, channel: opts.channel || null }]);
     if (v.closesMismatch) relink = { usd: v.allocation.allocatedUsd, fromDay: conf.nearDay, toDay: conf.farDay };
-    choice = choice || 'B';
     return { ok: true, data: data, validation: v, product: conf.product, id: conf.id, closesMismatch: !!v.closesMismatch,
-      relink: relink, choice: choice };
+      relink: relink, approval: approval };
   }
 
   var FXOpenAPI = {

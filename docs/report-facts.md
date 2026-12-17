@@ -1,5 +1,30 @@
 # FXShield – report facts (facts only, no prose)
 
+## fix2.0 facts (17 Dec 2026) – use these for the current version
+
+Source: the repository on 17 Dec 2026 after the master implementation prompt (branch fix2.0, not committed).
+Everything below the line "Source of every fact: … 16 Dec 2026" describes the earlier version and is kept as history.
+
+- Tests (`node tests/run.js`, 17 Dec 2026): **175 passed, 0 failed, 175 total**. Baseline before fix2.0: 145/145.
+  - engine reference 46/46 · policy & options 15/15 · workflow & approval 5/5 · partial bank data 6/6 ·
+    validation & import 24/24 · mapping 5/5 · open banking & confirmations 19/19 · rates 2/2 · language 2/2 ·
+    chatbot 24/24 · UI smoke 23/23 (stub DOM, no browser) · audit 4/4
+- Held-out chatbot (report only): set 2 tests/chat-heldout.js 13/19 = 68.4% (SEEN); set 3 tests/chat-heldout-3.js
+  14/19 = 73.7% (fresh, frozen 2026-12-17 before its first run; no tuning afterwards).
+- The report's "97 engine tests and 21 browser checks" (14 Dec) is not evidence for this version.
+- Browser evidence: scripted headless Chrome/Edge on file:// – see docs/build-log.md "fix2.0 browser check".
+- App files (index.html, bank-portal.html, css/, js/): 6,165 lines (`wc -l`): index.html 74, bank-portal.html 204,
+  css/style.css 251, js/chat.js 817, js/data.js 376, js/engine.js 1,211, js/i18n.js 403, js/import.js 644,
+  js/openapi.js 379, js/quotes.js 157, js/ui.js 1,439, js/workflow.js 210.
+- New reference numbers (all tested): partial data A only → observed VND 1,542.4m, outstanding VND 1,007.0m (PD01);
+  policy with contracts → shortfall VND 31,888,000, additional 0 (PC01); sensitivity on the Day-75 conversion rate
+  25,200 → 2,548.0 / 2,549.4, 25,340 → 2,555.0 both (crossing), 25,400 → 2,558.0 / 2,557.4 (SN01); quote difference
+  10 VND × USD 10,000 = VND 100,000 (Q01); duplicate posting held out VND 1,008.0m (PD03).
+- Bugs fixed in fix2.0: BUG-009 – BUG-022 (docs/build-log.md). Report corrections: docs/report-alignment.md.
+
+---
+
+
 Source of every fact: the repository on 16 Dec 2026, after Prompt 6. Test numbers are from `node tests/run.js`.
 
 ## Files (line counts, `wc -l`)

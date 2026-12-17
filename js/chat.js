@@ -20,7 +20,8 @@
   ];
 
   var CODES = ['MATURITY_MISMATCH', 'LIQUIDITY_SHORTFALL', 'OVER_HEDGE', 'POSTING_DIFFERENCE', 'FEE_REVIEW', 'STALE_RATE',
-    'EXPECTED_RECEIPT_MISSING', 'SWAP_POSTED_WITHOUT_CONFIRMATION'];
+    'EXPECTED_RECEIPT_MISSING', 'SWAP_POSTED_WITHOUT_CONFIRMATION', 'DUPLICATE_POSTING', 'POSTING_MISSING', 'APPROVAL_UNVERIFIED',
+    'INTERBANK_TRANSFER_REQUIRED'];
   var CODE_TEXT = {
     MATURITY_MISMATCH: 'A forward delivers USD on a day when the linked receipt is no longer scheduled (for example after a payment delay).',
     LIQUIDITY_SHORTFALL: 'The projected USD balance across banks falls below zero on a day in the maturity ladder.',
@@ -30,7 +31,11 @@
       'FXShield flags it for review and does not rule on whether the charge is permitted.',
     STALE_RATE: 'A rate record is older than the allowed age at the time it is used.',
     EXPECTED_RECEIPT_MISSING: 'A scheduled receipt was not seen in the bank data by its due day.',
-    SWAP_POSTED_WITHOUT_CONFIRMATION: 'The bank posted swap legs but no validated swap confirmation is recorded in FXShield.'
+    SWAP_POSTED_WITHOUT_CONFIRMATION: 'The bank posted swap legs but no validated swap confirmation is recorded in FXShield.',
+    DUPLICATE_POSTING: 'The bank posted the same entry more than once. Only the first posting is counted until the bank explains it.',
+    POSTING_MISSING: 'The bank data covers the day of an expected FX leg but has no entry for it.',
+    APPROVAL_UNVERIFIED: 'A bank confirmation arrived that matches no CFO approval (or conflicts with it). The deal is recorded; the case stays open until the CFO reviews it.',
+    INTERBANK_TRANSFER_REQUIRED: 'A bank needs USD on a day when the USD arrives at another bank. FXShield does not assume a transfer between banks.'
   };
 
   var TERMS = [
@@ -388,18 +393,28 @@
       (k.outcomeKind === 'ACTUAL' ? 'Actual' : 'Projected' + (k.pendingBankConfirmation ? ', pending bank confirmation' : ''));
   }
   function ansBridge(st, a) {
-    var d = st.data, b = a.bridge;
+    var d = st.data, b = a.bridge, k = a.kpis;
     if (!b) {
-      return { lead: 'No settlement path has been chosen yet, so there is no variance bridge.',
-        more: ['Budget ' + vndM(a.exposure.budgetVnd) + '; the CFO chooses Path A or Path B on the Dashboard.'], detail: [],
+      return { lead: 'No plan has been approved or executed yet, so there is no variance bridge.',
+        more: ['Budget ' + vndM(a.exposure.budgetVnd) + '; the accountant submits a plan and the CFO approves it on the Options & approval screen.'], detail: [],
         sources: uniq(oblIds(d)), linkScreen: 'settlement', yes: false };
     }
     var s = F().signedM;
+    if (k.outcomeKind === 'PARTIAL') {
+      var cov = a.coverage || { receivedCount: 0, expectedCount: 0, missing: [] };
+      return {
+        lead: 'Final result withheld: ' + (cov.missing.length ? cov.receivedCount + ' of ' + cov.expectedCount + ' expected banks received' : 'expected bank entries are missing') +
+          '. Observed so far ' + vndM(k.observedVnd) + '; ' + vndM(k.outstandingExpectedVnd) + ' net still expected' + (cov.missing.length ? ' from ' + cov.missing.join(', ') : '') + '.',
+        more: ['No final variance and no unexplained difference until every expected bank reports. A pending connection is not a loss.'],
+        detail: ['Explained so far (expected): ' + bridgeFigures(a) + ' (VND m), explained ' + vndM(b.explainedVnd) + '.'],
+        sources: uniq(oblIds(d).concat((d.postings || []).map(function (p) { return p.id; }))), linkScreen: 'settlement', yes: false
+      };
+    }
     return {
-      lead: 'The outcome is ' + vndM(b.bankRecordedVnd) + ' (' + bridgeKind(a) + ') against a budget of ' + vndM(b.budgetVnd) + ', a variance of ' + s(a.kpis.varianceVnd) + ' (VND m).',
+      lead: 'The outcome is ' + vndM(b.bankRecordedVnd) + ' (' + bridgeKind(a) + ') against a budget of ' + vndM(b.budgetVnd) + ', a variance of ' + s(k.varianceVnd) + ' (VND m).',
       more: ['Bridge: ' + bridgeFigures(a) + ' (VND m), explained ' + vndM(b.explainedVnd) + '.', 'Residual ' + s(b.residualVnd) + ' between what the rates explain and what the bank recorded.'],
       detail: ['Market move = benchmark vs budget rate; forward = contract rate vs benchmark; swap = far-leg rate vs benchmark; spread = bank rate vs benchmark.']
-        .concat(a.kpis.swapConfirmationMissing ? ['SWAP_POSTED_WITHOUT_CONFIRMATION is open.'] : []),
+        .concat(k.swapConfirmationMissing ? ['SWAP_POSTED_WITHOUT_CONFIRMATION is open.'] : []),
       sources: uniq(oblIds(d).concat(fwdIds(d), (d.swapConfirmations || []).map(function (x) { return x.id; }), (d.postings || []).map(function (p) { return p.id; }))),
       linkScreen: 'settlement', yes: true
     };
@@ -413,7 +428,11 @@
     FEE_REVIEW: 'FEE_REVIEW flags a bank charge labelled as an FX fee for review under Circular 02/2021; FXShield does not rule on it.',
     STALE_RATE: 'STALE_RATE means a rate record is older than the allowed age when it is used.',
     EXPECTED_RECEIPT_MISSING: 'EXPECTED_RECEIPT_MISSING means a scheduled receipt was not seen in the bank data by its due day.',
-    SWAP_POSTED_WITHOUT_CONFIRMATION: 'SWAP_POSTED_WITHOUT_CONFIRMATION means the bank posted swap legs but no validated swap confirmation is recorded.'
+    SWAP_POSTED_WITHOUT_CONFIRMATION: 'SWAP_POSTED_WITHOUT_CONFIRMATION means the bank posted swap legs but no validated swap confirmation is recorded.',
+    DUPLICATE_POSTING: 'DUPLICATE_POSTING means the bank posted one entry more than once; only the first is counted.',
+    POSTING_MISSING: 'POSTING_MISSING means the bank data covers the day of an expected FX leg but has no entry for it.',
+    APPROVAL_UNVERIFIED: 'APPROVAL_UNVERIFIED means a bank confirmation arrived without a matching CFO approval; the case stays open for CFO review.',
+    INTERBANK_TRANSFER_REQUIRED: 'INTERBANK_TRANSFER_REQUIRED means USD must move between banks before a delivery; FXShield never assumes the transfer.'
   };
   function ansException(st, a, n) {
     var codes = n.entities.codes;
@@ -471,16 +490,17 @@
         ' and MATURITY_MISMATCH is ' + (mm ? mm.status : 'RESOLVED') + '.';
       detail.push(conf.id + ' (' + conf.bank + '): near Day ' + conf.nearDay + ' at ' + rate(conf.nearRate) + ', far Day ' + conf.farDay + ' at ' + rate(conf.farRate) + '.');
       src.push(conf.id);
-    } else if (st.choice === 'B') {
-      status = 'The CFO chose Path B, pending bank confirmation until a validated swap confirmation comes back from the bank platform.';
-    } else if (st.choice === 'A') {
-      status = 'The CFO chose Path A (spot cover on Day ' + o.day + ').';
     } else {
-      status = 'Awaiting the CFO\'s decision.';
+      var stLabel = { NOT_STARTED: 'No plan prepared yet.', DRAFT: 'The accountant is preparing a plan (draft).',
+        SUBMITTED: 'A plan is submitted and waiting for the CFO.', RETURNED: 'The CFO returned the plan with a reason.',
+        NEEDS_REVIEW: 'The terms changed after submission or approval: the plan must be reviewed and resubmitted.',
+        APPROVED: st.choice === 'B' ? 'The CFO approved Path B; it is pending bank confirmation until a validated swap confirmation comes back.'
+          : 'The CFO approved Path A (spot purchase on Day ' + o.day + '); the gap stays open until the bank posts the purchase.' };
+      status = stLabel[st.caseStatus || (st.choice ? 'APPROVED' : 'NOT_STARTED')] || 'Awaiting a decision.';
     }
     return {
       lead: o.paths.map(function (p) { return 'Path ' + p.id + ' gives ' + vndM(p.baseVnd); }).join(' and ') + ' for the ' + usd(o.mismatchUsd) + ' mismatch on Day ' + o.day + '.',
-      more: [status, BOUNDARY], detail: detail, sources: uniq(src), linkScreen: 'exposure', yes: true
+      more: [status, BOUNDARY], detail: detail, sources: uniq(src), linkScreen: 'decisions', yes: true
     };
   }
 
@@ -602,9 +622,13 @@
         }
         if (o.lossLimitVnd == null) { o.lossLimitVnd = pdf.lossLimitVnd; used.push('loss limit ' + vndM(o.lossLimitVnd)); }
         var inp = Eng().policyInputs(d, o), r = Eng().policyCover(inp);
+        var pc = d.obligations.length ? Eng().policyCheck(d, { obligationId: d.obligations[0].id, stressPct: o.stressPct, stressedRate: o.stressedRate, lossLimitVnd: o.lossLimitVnd }) : null;
+        var withExisting = pc && pc.ok && pc.existingUsd ? ' With the existing contracts (' + usd(pc.existingUsd) + '): stress shortfall ' + vndM(pc.shortfallVnd) + ' against the limit ' +
+          vndM(pc.lossLimitVnd) + ' -> ' + pc.status + ', additional ' + (pc.additionalUsd == null ? 'needs a quote' : usd(pc.additionalUsd)) + '.' +
+          (pc.timing.length ? ' Timing is separate: ' + usd(pc.timing[0].shortUsd) + ' short on Day ' + pc.timing[0].day + '.' : '') : '';
         return { live: (used.length === 3 ? 'With the default inputs (' + used.join(', ') + ')' : 'With the current inputs' + (used.length ? ' (defaults: ' + used.join(', ') + ')' : '')) +
           ': stressed rate ' + rate(inp.stressedRate) + ', loss limit ' + vndM(inp.lossLimitVnd) + ', hedge maturity Day ' + inp.maturityDay +
-          (r.hedgeRatio != null ? ' -> required cover ' + F().pct(r.hedgeRatio) + ' (' + usd(r.requiredCoverUsd) + '), ' + r.status : ' -> ' + r.status) + '.',
+          (r.hedgeRatio != null ? ' -> required cover ' + F().pct(r.hedgeRatio) + ' (' + usd(r.requiredCoverUsd) + '), ' + r.status : ' -> ' + r.status) + '.', extra: withExisting.trim() || null,
           sources: oblIds(d).concat(d.forwards.length ? [d.forwards[0].id] : []) };
       case 'maturity mismatch':
         var mm = ex('MATURITY_MISMATCH');
@@ -637,7 +661,11 @@
         return { live: 'Now: ' + Data().BANKS.map(function (b) { return consentLine(st, b).text; }).join('; ') + '.',
           sources: Data().BANKS.map(function (b) { var c = (d.consents || {})[b]; return c ? c.consentId : null; }) };
       default: // variance bridge
-        if (!a.bridge) return { live: 'Now: no settlement path has been chosen yet, so there is no bridge.', sources: [] };
+        if (!a.bridge) return { live: 'Now: no plan has been approved or executed yet, so there is no bridge.', sources: [] };
+        if (k.outcomeKind === 'PARTIAL') {
+          return { live: 'Now: Final result withheld – ' + (a.coverage && a.coverage.missing.length ? a.coverage.receivedCount + ' of ' + a.coverage.expectedCount + ' expected banks received' : 'expected entries are missing') +
+            '; observed so far ' + vndM(k.observedVnd) + ', ' + vndM(k.outstandingExpectedVnd) + ' net still expected. No unexplained difference is computed until every expected bank reports.', sources: oblIds(d) };
+        }
         return { live: 'Now (' + bridgeKind(a) + '): budget ' + vndM(a.bridge.budgetVnd) + ', ' + bridgeFigures(a) + ', residual ' + F().signedM(a.bridge.residualVnd) +
           ', bank-recorded ' + vndM(a.bridge.bankRecordedVnd) + ' (VND m).', sources: oblIds(d).concat(fwdIds(d)) };
     }
@@ -649,7 +677,7 @@
         more: ['Ask for example "explain the maturity ladder".'], detail: [], sources: [], linkScreen: null };
     }
     var c = CONCEPTS.filter(function (x) { return x.id === id; })[0], t = CONCEPT_TEXT[id], live = conceptLive(id, st, a);
-    return { lead: t[0], more: [t[1], live.live], detail: n.entities.concepts.slice(1).map(function (o) { return CONCEPT_TEXT[o][0]; }),
+    return { lead: t[0], more: [t[1], live.live], detail: (live.extra ? [live.extra] : []).concat(n.entities.concepts.slice(1).map(function (o) { return CONCEPT_TEXT[o][0]; })),
       sources: uniq(live.sources || []), linkScreen: c.screen };
   }
 
@@ -663,8 +691,59 @@
     'Use the policy calculator on the Exposure & hedge policy screen: it applies the company\'s own approved loss limit. Decisions are made by the CFO.';
   var UNKNOWN_TEXT = 'I can only answer questions about this company\'s FXShield data. Try one of the suggested questions.';
 
+  // Screen ids of the current UI (the old "exceptions" screen is now "cases").
+  var SCREEN_MAP = { exceptions: 'cases' };
+  // Per-screen suggested questions (EN | VI). The VI questions are matched by the same accent-stripped model.
+  var CHIPS_BY_SCREEN = {
+    dashboard: [['Why is there a USD gap on Day 60?', 'Tại sao thiếu USD ngày 60?'], ['What is our USD exposure and cover?', 'Rủi ro USD và tỷ lệ phòng ngừa là bao nhiêu?'], ['What are our options for the delayed payment?', 'Có những phương án nào cho khoản trả chậm?']],
+    exposure: [['What is our USD exposure and cover?', 'Rủi ro USD và tỷ lệ phòng ngừa là bao nhiêu?'], ['Explain the policy calculator', 'Giải thích công cụ kiểm tra chính sách'], ['Why is there a USD gap on Day 60?', 'Tại sao thiếu USD ngày 60?']],
+    decisions: [['What are our options for the delayed payment?', 'Có những phương án nào cho khoản trả chậm?'], ['Explain the swap legs', 'Giải thích hai vế hoán đổi'], ['What is simulated in this demo?', 'Những gì trong demo là mô phỏng?']],
+    banks: [['Which data is shared with the banks?', 'Dữ liệu nào được chia sẻ với ngân hàng?'], ['When does the consent expire?', 'Khi nào ủy quyền hết hạn?'], ['What is simulated in this demo?', 'Những gì trong demo là mô phỏng?']],
+    settlement: [['Explain the variance bridge', 'Giải thích chênh lệch so với ngân sách'], ['explain FEE_REVIEW', 'giải thích FEE_REVIEW'], ['What are the open exceptions?', 'Có những ngoại lệ nào đang mở?']],
+    cases: [['What are the open exceptions?', 'Có những ngoại lệ nào đang mở?'], ['explain MATURITY_MISMATCH', 'giải thích MATURITY_MISMATCH'], ['Explain the variance bridge', 'Giải thích chênh lệch so với ngân sách']],
+    import: [['What is simulated in this demo?', 'Những gì trong demo là mô phỏng?'], ['Which data is shared with the banks?', 'Dữ liệu nào được chia sẻ với ngân hàng?'], ['What is our USD exposure and cover?', 'Rủi ro USD và tỷ lệ phòng ngừa là bao nhiêu?']],
+    audit: [['explain audit chain', 'giải thích chuỗi nhật ký'], ['What is simulated in this demo?', 'Những gì trong demo là mô phỏng?'], ['What are the open exceptions?', 'Có những ngoại lệ nào đang mở?']]
+  };
+  function chipsFor(screen, lang) {
+    var list = CHIPS_BY_SCREEN[screen];
+    if (!list) return CHIPS.slice();
+    return list.map(function (x) { return lang === 'vi' ? x[1] : x[0]; });
+  }
+
+  // Vietnamese answers for the core intents, built from the same engine figures (never translated from the English text).
+  // Other intents answer in English with a one-line note (documented limitation).
+  function I18() { return root.FXI18n; }
+  function viAnswer(intent, st, a, n) {
+    var f = I18().fmt('vi'), k = a.kpis, x = a.exposure, d = st.data;
+    switch (intent) {
+      case 'exposure':
+        return 'Rủi ro USD ròng ' + f.usd(x.netUsd) + '; đã khóa tỷ giá bằng kỳ hạn ' + f.usd(x.hedgedUsd) + ' (' + f.pctN(x.coverPct) + '). Còn ' + f.usd(x.residualUsd) + ' chưa phòng ngừa; ngân sách ' + f.vndM(x.budgetVnd) + '.' +
+          (a.position && a.position.settled ? ' Hóa đơn đã tất toán: hôm nay không còn rủi ro mở.' : '');
+      case 'gap': {
+        var dayNo = n.entities.days[0] != null ? n.entities.days[0] : (k.minBalanceUsd < 0 ? k.minBalanceDay : null);
+        var e = a.ladder.days.filter(function (y) { return y.day === dayNo; })[0];
+        if (!e) return 'Không có dòng tiền USD theo lịch vào ' + (dayNo == null ? 'ngày được hỏi' : f.day(dayNo)) + '.';
+        if (e.balanceUsd >= 0) return 'Không thiếu USD vào ' + f.day(e.day) + ': số dư dự kiến ' + f.usd(e.balanceUsd) + ' (thu ' + f.usd(e.inflowUsd) + ', chi ' + f.usd(e.outflowUsd) + ').';
+        return f.day(e.day) + ' dự kiến thiếu ' + f.usd(-e.balanceUsd) + ': thu ' + f.usd(e.inflowUsd) + ', phải giao ' + f.usd(e.outflowUsd) + '. Nguyên nhân: tiền khách về sau hạn giao của hợp đồng kỳ hạn (MATURITY_MISMATCH). Đây là nhu cầu vốn, không phải khoản lỗ.';
+      }
+      case 'bridge':
+        if (!a.bridge) return 'Chưa có phương án được duyệt hoặc đã thực hiện nên chưa có cầu nối chênh lệch. Ngân sách ' + f.vndM(x.budgetVnd) + '.';
+        if (k.outcomeKind === 'PARTIAL') return 'Chưa có kết quả cuối cùng: đã nhận ' + a.coverage.receivedCount + '/' + a.coverage.expectedCount + ' ngân hàng dự kiến. Đã ghi nhận ' + f.vndM(k.observedVnd) + '; còn chờ ' + f.vndM(k.outstandingExpectedVnd) + '. Chưa tính chênh lệch chưa giải thích.';
+        return 'Kết quả ' + f.vndM(a.bridge.bankRecordedVnd) + ' (' + (k.outcomeKind === 'ACTUAL' ? 'theo ngân hàng' : 'dự kiến') + ') so với ngân sách ' + f.vndM(a.bridge.budgetVnd) + ', chênh lệch ' + f.signedM(k.varianceVnd) + ' triệu VND; phần chưa giải thích ' + f.signedM(a.bridge.residualVnd) + ' triệu.';
+      case 'options': {
+        var o = a.options;
+        if (!o || !o.paths || !o.paths.length || !o.mismatchUsd) return 'Không có chênh lệch kỳ hạn nên không có phương án cần so sánh.';
+        return 'Với khoản thiếu ' + f.usd(o.mismatchUsd) + ' vào ' + f.day(o.day) + ': phương án A (mua giao ngay) cho ' + f.vndM(o.paths[0].baseVnd) + ', phương án B (hoán đổi đổi kỳ hạn) cho ' + f.vndM(o.paths[1].baseVnd) + ' theo giả định kịch bản. CFO quyết định; ngân hàng thực hiện; FXShield chỉ chuẩn bị số liệu.';
+      }
+      default: return null;
+    }
+  }
+  var VI_GUARD = 'FXShield không tư vấn có nên phòng ngừa hay phòng ngừa bao nhiêu, chọn ngân hàng nào, chọn phương án nào hay tỷ giá sẽ đi đâu. Hãy dùng công cụ kiểm tra chính sách ở màn hình Dòng tiền và phòng ngừa rủi ro; CFO là người quyết định.';
+  var VI_UNKNOWN = 'Tôi chỉ trả lời câu hỏi về dữ liệu FXShield của công ty này. Hãy thử một câu hỏi gợi ý.';
+  var VI_FALLBACK = '(Câu trả lời tiếng Việt cho câu hỏi này chưa có – trả lời bằng tiếng Anh.) ';
+
   // answer(question, state, context?, opts?): context = the previous answer's .context (one turn); opts.forceIntent = a "Did you mean" pick.
-  function answer(question, state, context, opts) {
+  function answerCore(question, state, context, opts) {
     opts = opts || {};
     var n = normalise(question);
     var qtype = questionType(n);
@@ -710,9 +789,29 @@
       context: { intent: pick.intent, entities: n.entities, qtype: qtype } });
   }
 
+  function answer(question, state, context, opts) {
+    opts = opts || {};
+    var lang = opts.lang || (state && state.lang) || 'en';
+    var r = answerCore(question, state, context, opts);
+    if (r.linkScreen && SCREEN_MAP[r.linkScreen]) r.linkScreen = SCREEN_MAP[r.linkScreen];
+    r.lang = lang;
+    if (lang === 'vi' && I18()) {
+      if (r.intent === 'guardrail') r.text = VI_GUARD;
+      else if (r.intent === 'unknown') r.text = VI_UNKNOWN;
+      else if (r.intent === 'clarify') r.text = 'Ý bạn là ' + r.choices[0].label + ' hay ' + r.choices[1].label + '?';
+      else {
+        var vi = null;
+        try { vi = viAnswer(r.intent, state || {}, Eng().analyse(state.data, { choice: state.choice || null, bands: state.bands || Data().stressBands }), normalise(question)); } catch (e) { vi = null; }
+        if (vi) { r.detail = r.text + (r.detail ? '\n' + r.detail : ''); r.text = vi; }
+        else r.text = VI_FALLBACK + r.text;
+      }
+    }
+    return r;
+  }
+
   var FXChat = { THRESHOLD: THRESHOLD, CLARIFY_GAP: CLARIFY_GAP, CLARIFY_MIN_SECOND: CLARIFY_MIN_SECOND, CHIPS: CHIPS, INTENTS: INTENTS, CONCEPTS: CONCEPTS,
     normalise: normalise, questionType: questionType, rank: function (q) { return rank(normalise(q)); }, pickIntent: pickIntent,
-    answer: answer, osa: osa };
+    answer: answer, osa: osa, chipsFor: chipsFor, CHIPS_BY_SCREEN: CHIPS_BY_SCREEN };
   root.FXChat = FXChat;
   if (typeof module !== 'undefined' && module.exports) module.exports = FXChat;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

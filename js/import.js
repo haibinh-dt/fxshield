@@ -32,6 +32,13 @@
     if (!/^-?\d+(\.\d+)?$/.test(s)) return null;
     return Number(s);
   }
+  // "100.000" or "-1.500" (one dot group of exactly three digits) reads as 100 in US style and as 100,000 in Vietnamese
+  // style: it is ambiguous. Validation refuses it until the user confirms the file's number format (ctx.numberFormat).
+  function amountAmbiguous(v) { return typeof v === 'string' && /^-?\d{1,3}\.\d{3}$/.test(v.replace(/\s/g, '')); }
+  function resolveAmbiguous(v, numberFormat) {
+    var s = String(v).replace(/\s/g, '');
+    return numberFormat === 'DOT_THOUSANDS' ? Number(s.replace('.', '')) : Number(s);
+  }
   // Dates: ISO "2026-09-14" (optionally with time) or Vietnamese day-first "14/09/2026". Returns {iso, day} or null.
   function parseDate(v) {
     if (isBlank(v)) return null;
@@ -368,6 +375,18 @@
           if (f.required) err(row, f.field, f.missingCode || 'MISSING_FIELD', f.label + ' is missing.');
           return;
         }
+        if ((f.type === 'number' || f.type === 'balance') && amountAmbiguous(raw)) {
+          if (ctx.numberFormat !== 'DOT_THOUSANDS' && ctx.numberFormat !== 'DOT_DECIMAL') {
+            err(row, f.field, 'AMBIGUOUS_NUMBER_FORMAT', f.label + ' "' + raw + '" could be ' + String(resolveAmbiguous(raw, 'DOT_DECIMAL')) +
+              ' or ' + fmtInt(resolveAmbiguous(raw, 'DOT_THOUSANDS')) + '. Confirm the file\'s number format before importing.');
+            return;
+          }
+          var nv = resolveAmbiguous(raw, ctx.numberFormat);
+          if (f.type === 'number' && !(nv > 0)) { err(row, f.field, 'TYPE_ERROR', f.label + ' "' + raw + '" is not ' + TYPES[f.type].label + '.'); return; }
+          row.value[f.field] = nv;
+          row.warnings.push({ row: row.rowNo, code: 'NUMBER_FORMAT_CONFIRMED', message: '"' + raw + '" read as ' + fmtInt(nv) + ' (' + (ctx.numberFormat === 'DOT_THOUSANDS' ? 'dot = thousands' : 'dot = decimal') + ').' });
+          return;
+        }
         var v = TYPES[f.type].convert(raw, f);
         if (v == null) { err(row, f.field, 'TYPE_ERROR', f.label + ' "' + raw + '" is not ' + TYPES[f.type].label + '.'); return; }
         row.value[f.field] = v;
@@ -613,7 +632,7 @@
 
   var FXImport = {
     CONFIDENT: CONFIDENT, NAME_WEIGHT: NAME_WEIGHT, TYPE_WEIGHT: TYPE_WEIGHT, SCHEMAS: SCHEMAS,
-    normaliseName: normaliseName, parseAmount: parseAmount, parseDate: parseDate,
+    normaliseName: normaliseName, parseAmount: parseAmount, parseDate: parseDate, amountAmbiguous: amountAmbiguous,
     parseCsv: parseCsv, parseForwardsJson: parseForwardsJson, parseCamt053: parseCamt053,
     suggestMapping: suggestMapping, missingRequired: missingRequired, applyMapping: applyMapping,
     headerSignature: headerSignature, mappingToSaved: mappingToSaved, schemaField: schemaField,
