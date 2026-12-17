@@ -44,7 +44,7 @@ Needed to run: `index.html`, `bank-portal.html`, `css/`, `js/`. Evidence only: `
 node tests/run.js
 ```
 
-Result for this version (run 2026-12-17): **175 passed, 0 failed, 175 total**. Baseline before fix2.0: 145/145.
+Result for this version (run 2026-12-17): **178 passed, 0 failed, 178 total**. Baseline before fix2.0: 145/145.
 Held-out chatbot accuracy (report only, never fails the suite): set 2 13/19 (68.4%, now marked SEEN); set 3 – fresh, frozen before its first run – 14/19 (73.7%).
 The report's earlier counts (97 tests, 21 held-out questions) describe an earlier version and are **not** evidence for this one.
 
@@ -105,7 +105,7 @@ Known limitations:
 
 **Cách mở:** giải nén, giữ nguyên cấu trúc thư mục, nhấp đúp `index.html` (Chrome hoặc Edge, chạy từ `file://`, không cần mạng, máy chủ hay đăng nhập). Nút **EN | VI** trên thanh trên cùng đổi ngôn ngữ. **Đặt lại demo** đưa mọi kịch bản về Ngày 45.
 
-**Kiểm thử:** `node tests/run.js` → **175 đạt, 0 lỗi, 175 tổng** (ngày 17/12/2026). Số liệu 97/21 trong báo cáo thuộc phiên bản cũ, không dùng làm bằng chứng cho phiên bản này.
+**Kiểm thử:** `node tests/run.js` → **178 đạt, 0 lỗi, 178 tổng** (ngày 17/12/2026). Số liệu 97/21 trong báo cáo thuộc phiên bản cũ, không dùng làm bằng chứng cho phiên bản này.
 
 **Trình diễn 4 phút** (kịch bản REF-DELAY, vai trò Kế toán ngân quỹ):
 1. **Tổng quan:** "Ngày 60 dự kiến thiếu 10.000 USD." – một hồ sơ gồm 2 phát hiện liên kết. Nhấn **i** để xem giải thích.
