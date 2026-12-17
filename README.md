@@ -12,7 +12,7 @@ It is decision support only: no FX execution, no payments, no custody and no per
 1. Unzip the folder and keep its structure (index.html next to css/ and js/).
 2. Double-click `index.html`. It opens in Chrome or Microsoft Edge from `file://`. You need no server, no installation and no internet.
 3. Allow pop-ups for this page. The CFO's Path B opens `bank-portal.html` in a second window. If pop-ups are blocked, see the fallback in section e.
-4. "Reset demo" (top right) clears everything saved in this browser and returns all datasets to Day 45.
+4. "Reset demo" (top right) clears the working decisions and audit state for the active dataset and removes saved mappings. It preserves the selected dataset, role and screen. Each dataset keeps its own browser state; an unused dataset starts from its original synthetic state.
 
 ## b. Project structure
 
@@ -118,9 +118,9 @@ FXShield never executes trades, makes payments, holds custody or gives hedge adv
 ### Known limitations (copied from docs/build-log.md)
 
 - **Chatbot guardrails are rule lists (Phase 5b review).** "Ask FXShield" checks advice questions (whether or how
-  much to hedge, cheaper bank, rate forecasts, which path) with fixed patterns in English and Vietnamese. A creative
-  phrasing can miss them: in the held-out set, "is it a good time to buy a forward" was not caught and went to the
-  glossary. It then gets a definition, not advice, but not the no-advice reply either.
+  much to hedge, cheaper bank, rate forecasts, which path) with fixed patterns in English and Vietnamese. Creative
+  paraphrases can miss them, so an unusual advice question may not receive the no-advice reply. The official held-out
+  set remains 13/19 = 68.4%.
 - **Chatbot answers can only restate engine numbers (Phase 5b review).** Every figure comes from `FXEngine.analyse`
   (and `policyInputs`/`policyCover`) on the current state; the chatbot cannot combine figures in a new way, reason
   about data the engine does not model, or answer outside its 9 intents. Intent matching is TF-IDF over a fixed set of

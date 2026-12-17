@@ -166,9 +166,9 @@ import on screen 2. The download-and-import fallback is covered by tests R08 and
 ## Known limitations
 
 - **Chatbot guardrails are rule lists (Phase 5b review).** "Ask FXShield" checks advice questions (whether or how
-  much to hedge, cheaper bank, rate forecasts, which path) with fixed patterns in English and Vietnamese. A creative
-  phrasing can miss them: in the held-out set, "is it a good time to buy a forward" was not caught and went to the
-  glossary. It then gets a definition, not advice, but not the no-advice reply either.
+  much to hedge, cheaper bank, rate forecasts, which path) with fixed patterns in English and Vietnamese. Creative
+  paraphrases can miss them, so an unusual advice question may not receive the no-advice reply. The official held-out
+  set remains 13/19 = 68.4%.
 - **Chatbot answers can only restate engine numbers (Phase 5b review).** Every figure comes from `FXEngine.analyse`
   (and `policyInputs`/`policyCover`) on the current state; the chatbot cannot combine figures in a new way, reason
   about data the engine does not model, or answer outside its 9 intents. Intent matching is TF-IDF over a fixed set of
